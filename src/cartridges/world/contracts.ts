@@ -20,6 +20,7 @@ export interface WorldChunkPayload {
   colliderIndices: Uint32Array;
   surfaceType: "asphalt" | "dirt" | "mixed";
   trafficLanes: TrafficLaneSpline[];
+  buildings: Array<{ minX: number; minZ: number; maxX: number; maxZ: number }>;
 }
 
 export interface WorldEngineConfig {

@@ -27,6 +27,12 @@ export interface HudProps {
   hazardsOn: boolean;
   settingsOpen: boolean;
   getRoadLanes: () => TrafficLaneSpline[];
+  getBuildings?: () => Array<{
+    minX: number;
+    minZ: number;
+    maxX: number;
+    maxZ: number;
+  }>;
   onCycleCamera: () => void;
   onTogglePhone: () => void;
   onToggleMount: () => void;
@@ -112,6 +118,7 @@ export default function Hud({
   hazardsOn,
   settingsOpen,
   getRoadLanes,
+  getBuildings,
   onCycleCamera,
   onTogglePhone,
   onToggleMount,
@@ -295,6 +302,7 @@ export default function Hud({
           <MinimapCanvas
             telemetry={telemetry}
             getRoadLanes={getRoadLanes}
+            getBuildings={getBuildings}
             width={270}
             height={140}
             rangeMeters={340}

@@ -75,6 +75,14 @@ export interface BakedLane {
   isOneWay: boolean;
   laneIndex: number;
 }
+
+/** Axis-aligned footprint of a building, in chunk-local world coordinates. */
+export interface BuildingFootprint {
+  minX: number;
+  minZ: number;
+  maxX: number;
+  maxZ: number;
+}
 export interface BuildInput {
   key: string;
   reference: GeoCoordinate;
@@ -94,6 +102,7 @@ export interface BakedChunk {
   colliderVertices: Float32Array;
   colliderIndices: Uint32Array;
   lanes: BakedLane[];
+  buildings: BuildingFootprint[];
   source: DataMode;
 }
 export interface WorkerRequest {

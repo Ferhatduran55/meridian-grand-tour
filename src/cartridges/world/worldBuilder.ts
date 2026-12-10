@@ -4,6 +4,7 @@ import { TangentFrame } from "./coordinates";
 import type {
   BakedChunk,
   BakedLane,
+  BuildingFootprint,
   BuildInput,
   DemGrid,
   InstanceData,
@@ -203,102 +204,81 @@ function demoRoads(
   input: BuildInput,
   height: (x: number, z: number) => number,
 ): RoadPath[] {
-  const controls =
-    input.theme === "alpine"
-      ? [
-          [-200, 4600],
-          [80, 2800],
-          [-180, 1800],
-          [-380, 1050],
-          [-240, 680],
-          [-100, 430],
-          [-110, 260],
-          [-245, 120],
-          [-270, -15],
-          [-160, -115],
-          [5, -105],
-          [150, 10],
-          [215, 65],
-          [330, -20],
-          [325, -155],
-          [145, -340],
-          [45, -480],
-          [105, -650],
-          [230, -820],
-          [150, -1050],
-          [-100, -1240],
-          [-330, -1450],
-          [-250, -1810],
-          [0, -2300],
-          [-120, -3100],
-          [50, -4700],
-        ]
-      : [
-          [-70, 4200],
-          [-90, 2200],
-          [-45, 1100],
-          [0, 600],
-          [0, 350],
-          [0, -550],
-          [40, -1000],
-          [160, -2200],
-          [70, -4200],
-        ];
-  const curve = new CatmullRomCurve3(
-    controls.map(([x, z]) => new Vector3(x, 0, z)),
-    false,
-    "centripetal",
-  );
-  const points = curve.getSpacedPoints(Math.ceil(curve.getLength() / 4));
-  for (const p of points) {
-    p.y = height(p.x, p.z) + 0.65;
-    if (
-      (input.theme === "bosphorus" || input.theme === "tokyo") &&
-      p.z < 650 &&
-      p.z > -850
-    ) {
-      p.y = Math.max(
-        p.y,
-        25 + 18 * Math.sin(clamp((650 - p.z) / 1500) * Math.PI),
-      );
+  const cx = input.center.x,
+    cz = input.center.z;
+  const half = input.cellSize / 2;
+  // A tiling network of winding roads. Each road is a pure function of world Z
+  // (x = baseX + winding(z)), so adjacent chunks share a continuous road and
+  // EVERY chunk — including chunks loaded after a teleport — gets roads. The
+  // old scenic route was hardcoded to pass through the world origin only, which
+  // left teleported locations with no roads at all.
+  const spacing = 560;
+  const amplitude = 180;
+  const results: RoadPath[] = [];
+
+  const nStart = Math.floor((cx - half - amplitude - spacing) / spacing);
+  const nEnd = Math.ceil((cx + half + amplitude + spacing) / spacing);
+  for (let n = nStart; n <= nEnd; n++) {
+    const baseX = n * spacing;
+    const points: Vector3[] = [];
+    for (let z = cz - half - 90; z <= cz + half + 90; z += 9) {
+      const x =
+        baseX + Math.sin(z * 0.0017) * amplitude + Math.sin(z * 0.00043) * 70;
+      points.push(new Vector3(x, 0, z));
     }
-  }
-  smoothHeights(points, 12);
-  const result: RoadPath[] = [
-    {
-      id: "demo-scenic-route",
+    for (const p of points) {
+      p.y = height(p.x, p.z) + 0.65;
+      if (
+        (input.theme === "bosphorus" || input.theme === "tokyo") &&
+        p.z < 650 &&
+        p.z > -850
+      ) {
+        p.y = Math.max(
+          p.y,
+          25 + 18 * Math.sin(clamp((650 - p.z) / 1500) * Math.PI),
+        );
+      }
+    }
+    smoothHeights(points, 12);
+    // Only keep roads that actually cross this chunk's cell.
+    if (
+      !points.some(
+        (p) =>
+          Math.abs(p.x - cx) <= half + 70 && Math.abs(p.z - cz) <= half + 70,
+      )
+    )
+      continue;
+    results.push({
+      id: `demo-route-${n}`,
       points,
-      width: input.theme === "alpine" ? 13.5 : 21,
-      lanes: input.theme === "alpine" ? 2 : 4,
-      speed: input.theme === "alpine" ? 60 : 80,
+      width: input.theme === "alpine" ? 11 : 15,
+      lanes: 2,
+      speed: input.theme === "alpine" ? 60 : 70,
       bridge: input.theme === "bosphorus" || input.theme === "tokyo",
       tunnel: false,
       oneWay: false,
-    },
-  ];
+    });
+  }
+
+  // Francisco keeps a dense straight city grid (world-based so it tiles).
   if (input.theme === "francisco") {
-    for (let row = -4; row <= 4; row++) {
-      for (let axis = 0; axis < 2; axis++) {
-        const line: Vector3[] = [];
-        for (let s = -1600; s <= 1600; s += 6) {
-          const x = axis ? s : row * 210 + 80,
-            z = axis ? row * 210 : s;
-          line.push(new Vector3(x, height(x, z) + 0.65, z));
-        }
-        result.push({
-          id: `demo-city-${axis}-${row}`,
-          points: line,
-          width: 13,
-          lanes: 2,
-          speed: 40,
-          bridge: false,
-          tunnel: false,
-          oneWay: false,
-        });
-      }
+    const gridSpacing = 420;
+    for (let n = Math.floor((cx - half - gridSpacing) / gridSpacing); n <= Math.ceil((cx + half + gridSpacing) / gridSpacing); n++) {
+      const line: Vector3[] = [];
+      for (let z = cz - half - 90; z <= cz + half + 90; z += 9)
+        line.push(new Vector3(n * gridSpacing, height(n * gridSpacing, z) + 0.65, z));
+      if (line.some((p) => Math.abs(p.x - cx) <= half + 70))
+        results.push({ id: `demo-grid-x-${n}`, points: line, width: 12, lanes: 2, speed: 40, bridge: false, tunnel: false, oneWay: false });
+    }
+    for (let m = Math.floor((cz - half - gridSpacing) / gridSpacing); m <= Math.ceil((cz + half + gridSpacing) / gridSpacing); m++) {
+      const line: Vector3[] = [];
+      for (let x = cx - half - 90; x <= cx + half + 90; x += 9)
+        line.push(new Vector3(x, height(x, m * gridSpacing) + 0.65, m * gridSpacing));
+      if (line.some((p) => Math.abs(p.z - cz) <= half + 70))
+        results.push({ id: `demo-grid-z-${m}`, points: line, width: 12, lanes: 2, speed: 40, bridge: false, tunnel: false, oneWay: false });
     }
   }
-  return result;
+  return results;
 }
 
 function realRoads(
@@ -809,6 +789,19 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
       .reduce((s, p) => s.add(p), new Vector3())
       .divideScalar(rings[0].length);
     if (!inside(centroid.x, centroid.z)) return;
+    // Record the footprint (axis-aligned bounds of the outer ring) for the
+    // minimap. Coordinates are chunk-local world space.
+    let minX = Infinity,
+      minZ = Infinity,
+      maxX = -Infinity,
+      maxZ = -Infinity;
+    for (const p of rings[0]) {
+      if (p.x < minX) minX = p.x;
+      if (p.z < minZ) minZ = p.z;
+      if (p.x > maxX) maxX = p.x;
+      if (p.z > maxZ) maxZ = p.z;
+    }
+    buildingFootprints.push({ minX, minZ, maxX, maxZ });
     const ground = terrainHeight(centroid.x, centroid.z),
       top = ground + buildingHeight;
     const flattened: number[] = [],
@@ -854,6 +847,8 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
         base + indices[i],
       );
   }
+
+  const buildingFootprints: BuildingFootprint[] = [];
 
   if (input.buildings) {
     if (input.mode === "live")
@@ -1052,6 +1047,7 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
     colliderVertices,
     colliderIndices,
     lanes,
+    buildings: buildingFootprints,
     source: input.mode,
   };
 }
