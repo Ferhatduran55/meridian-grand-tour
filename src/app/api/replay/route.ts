@@ -12,6 +12,7 @@ import { db } from "@/db";
 import { tripLegs } from "@/db/schema";
 import { desc, eq } from "drizzle-orm";
 import { queryNumber, queryString } from "@/lib/api";
+import { readOrNull } from "@/lib/db-fallback";
 
 export const dynamic = "force-dynamic";
 
@@ -30,8 +31,12 @@ export async function GET(request: Request) {
   let source = "canonical";
 
   if (legId) {
-    const rows = await db.select().from(tripLegs).where(eq(tripLegs.id, legId)).limit(1);
-    const stored = rows[0]?.samples;
+    // A stored leg may be unreachable (no database) — fall back to the
+    // canonical trip rather than failing the inspector.
+    const stored = await readOrNull(async () => {
+      const rows = await db.select().from(tripLegs).where(eq(tripLegs.id, legId)).limit(1);
+      return rows[0]?.samples;
+    });
     if (stored && Array.isArray(stored) && stored.length > 0) {
       samples = stored as ReplaySample[];
       source = "leg";
