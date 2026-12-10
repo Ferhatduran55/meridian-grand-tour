@@ -30,6 +30,15 @@ import type {
 } from "@/lib/types";
 import { actionLimiter, canRequestRide, interestView, profileLimiter, reactionLimiter } from "@/lib/spatial";
 import { createFeedReaction } from "@/lib/reaction-feed-db";
+import { createMemoryReaction } from "@/lib/reaction-feed-memory";
+import { addMemoryPhoto, removeMemoryPhoto } from "@/lib/lobby-memory";
+import {
+  closeMemoryLeg,
+  deleteMemoryProfile,
+  newMemoryId,
+  openMemoryLeg,
+  saveMemoryProfile,
+} from "@/lib/memory-writes";
 import { claimSeat, reapPlan } from "@/lib/session";
 import { isReaction } from "@/lib/social";
 import { annotate } from "@/lib/annotations";
@@ -563,19 +572,35 @@ export async function dispatch(action: Action): Promise<ActionResponse> {
           };
         }
         const validated = validateProfile(action);
-        if (action.id) {
-          await db
-            .update(driverProfiles)
-            .set({ ...validated, updatedAt: new Date() })
-            .where(eq(driverProfiles.id, action.id));
-        } else {
-          await db.insert(driverProfiles).values(validated);
+        try {
+          if (action.id) {
+            await db
+              .update(driverProfiles)
+              .set({ ...validated, updatedAt: new Date() })
+              .where(eq(driverProfiles.id, action.id));
+          } else {
+            await db.insert(driverProfiles).values(validated);
+          }
+        } catch (err) {
+          if (!isConnectionError(err)) throw err;
+          markDatabaseUnavailable();
+          saveMemoryProfile({
+            id: action.id ?? newMemoryId(),
+            ...validated,
+            updatedAt: new Date().toISOString(),
+          });
         }
         return { ok: true };
       }
 
       case "deleteProfile": {
-        await db.delete(driverProfiles).where(eq(driverProfiles.id, action.id));
+        try {
+          await db.delete(driverProfiles).where(eq(driverProfiles.id, action.id));
+        } catch (err) {
+          if (!isConnectionError(err)) throw err;
+          markDatabaseUnavailable();
+          deleteMemoryProfile(action.id);
+        }
         return { ok: true };
       }
 
@@ -596,6 +621,7 @@ export async function dispatch(action: Action): Promise<ActionResponse> {
       }
 
       case "startLeg": {
+        try {
         // A driver never has two legs in flight — close anything still open.
         await db
           .update(tripLegs)
@@ -609,10 +635,16 @@ export async function dispatch(action: Action): Promise<ActionResponse> {
           weather: action.weather,
           vehicle: action.vehicle,
         });
+        } catch (err) {
+          if (!isConnectionError(err)) throw err;
+          markDatabaseUnavailable();
+          openMemoryLeg(action);
+        }
         return { ok: true };
       }
 
       case "endLeg": {
+        try {
         const [open] = await db
           .select()
           .from(tripLegs)
@@ -634,6 +666,11 @@ export async function dispatch(action: Action): Promise<ActionResponse> {
               samples: action.samples ?? null,
             })
             .where(eq(tripLegs.id, open.id));
+        }
+        } catch (err) {
+          if (!isConnectionError(err)) throw err;
+          markDatabaseUnavailable();
+          closeMemoryLeg(action);
         }
         return { ok: true };
       }
@@ -665,7 +702,11 @@ export async function dispatch(action: Action): Promise<ActionResponse> {
         if (!reactionLimiter.check(`react:${action.playerId}`)) {
           return { ok: false, error: "A little breathing room — try reacting again in a minute." };
         }
-        const created = await createFeedReaction(action);
+        const created = await createFeedReaction(action).catch((err) => {
+          if (!isConnectionError(err)) throw err;
+          markDatabaseUnavailable();
+          return createMemoryReaction(action);
+        });
         if (!created.ok) return created;
         // A resolved, compact moment goes to every connected traveller.
         // Unlike a full lobby push, this frame cannot contain photo data URIs.
@@ -914,19 +955,31 @@ export async function dispatch(action: Action): Promise<ActionResponse> {
       }
 
       case "addPhoto": {
-        await db.insert(tripPhotos).values({
-          title: action.title,
-          src: action.src,
-          latitude: action.latitude,
-          longitude: action.longitude,
-          mood: action.mood,
-          meta: action.meta ?? null,
-        });
+        try {
+          await db.insert(tripPhotos).values({
+            title: action.title,
+            src: action.src,
+            latitude: action.latitude,
+            longitude: action.longitude,
+            mood: action.mood,
+            meta: action.meta ?? null,
+          });
+        } catch (err) {
+          if (!isConnectionError(err)) throw err;
+          markDatabaseUnavailable();
+          addMemoryPhoto(action);
+        }
         break;
       }
 
       case "removePhoto": {
-        await db.delete(tripPhotos).where(eq(tripPhotos.id, action.id));
+        try {
+          await db.delete(tripPhotos).where(eq(tripPhotos.id, action.id));
+        } catch (err) {
+          if (!isConnectionError(err)) throw err;
+          markDatabaseUnavailable();
+          removeMemoryPhoto(action.id);
+        }
         break;
       }
 
