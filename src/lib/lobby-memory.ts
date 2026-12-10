@@ -13,8 +13,11 @@ import { clampTuning, DEFAULT_TUNING } from "@/lib/types";
 import { clampWear, FRESH_WEAR } from "@/lib/wear";
 import { interestView } from "@/lib/spatial";
 import { bus } from "@/lib/bus";
-import { formatCaption } from "@/lib/journal";
+import { formatCaption, type PhotoMeta } from "@/lib/journal";
 import type { Telemetry } from "@/db/schema";
+import { createMemoryReaction, publishMemoryReaction } from "@/lib/reaction-feed-memory";
+import { closeMemoryLeg, openMemoryLeg } from "@/lib/memory-writes";
+import { reactionLimiter } from "@/lib/spatial";
 
 interface MemoryStore {
   seeded: boolean;
@@ -62,7 +65,7 @@ const NPC_SEED: Array<{
   telemetry: Telemetry;
 }> = [
   {
-    id: "npc-mika",
+    id: "0f7b2c1a-0001-4a01-8f01-100000000001",
     handle: "Mika Aoyama",
     avatar: { name: "Mika Aoyama", age: 29, pronouns: "she/her", skin: "#E8B891", hair: "crop", outfit: "olive-field-jacket" },
     vehicle: "gt",
@@ -71,7 +74,7 @@ const NPC_SEED: Array<{
     telemetry: { latitude: 35.0116, longitude: 135.7681, altitude: 56, heading: 214, speed: 82, rpm: 3200, gear: 4, surface: "asphalt", lights: true, hazards: false },
   },
   {
-    id: "npc-olafur",
+    id: "0f7b2c1a-0002-4a02-8f02-100000000002",
     handle: "Ólafur Reynis",
     avatar: { name: "Ólafur Reynis", age: 41, pronouns: "he/him", skin: "#EFD6BE", hair: "shaggy", facialHair: "full-beard", outfit: "wool-crew" },
     vehicle: "offroad",
@@ -80,7 +83,7 @@ const NPC_SEED: Array<{
     telemetry: { latitude: 64.1466, longitude: -21.9426, altitude: 12, heading: 88, speed: 46, rpm: 2100, gear: 3, surface: "gravel", lights: true, hazards: false },
   },
   {
-    id: "npc-tessa",
+    id: "0f7b2c1a-0003-4a03-8f03-100000000003",
     handle: "Tessa Marchetti",
     avatar: { name: "Tessa Marchetti", age: 24, pronouns: "she/her", skin: "#C98F63", hair: "long-waves", glasses: true, outfit: "denim-trucker" },
     vehicle: "hatchback",
@@ -89,7 +92,7 @@ const NPC_SEED: Array<{
     telemetry: { latitude: -45.0312, longitude: 168.6626, altitude: 312, heading: 302, speed: 64, rpm: 2600, gear: 4, surface: "asphalt", lights: false, hazards: false },
   },
   {
-    id: "npc-rowan",
+    id: "0f7b2c1a-0004-4a04-8f04-100000000004",
     handle: "Rowan Whitfield",
     avatar: { name: "Rowan Whitfield", age: 35, pronouns: "they/them", skin: "#8D5A3B", hair: "locs", outfit: "canvas-parka" },
     vehicle: "offroad",
@@ -134,9 +137,9 @@ export function ensureMemorySeed(): void {
     store.players.set(player.id, player);
   }
 
-  const host = store.players.get("npc-mika");
+  const host = store.players.get(NPC_SEED[0].id);
   if (host) {
-    const roomId = "room-kyoto-01";
+    const roomId = "0f7b2c1a-1000-4b01-8f01-200000000001";
     store.rooms.set(roomId, {
       id: roomId,
       code: "KYOTO1",
@@ -156,7 +159,7 @@ export function ensureMemorySeed(): void {
       mediaUpdatedAt: now,
       seats: [
         {
-          id: "seat-mika-0",
+          id: "0f7b2c1a-2000-4c01-8f01-300000000001",
           roomId,
           playerId: host.id,
           seatIndex: 0,
@@ -166,6 +169,56 @@ export function ensureMemorySeed(): void {
       ],
     });
   }
+
+  // Two genuine seeded photographs — the reaction feed and the roadbook
+  // export both reference them, and the files ship in /public/images.
+  const photos: PhotoRecord[] = [
+    {
+      id: "0f7b2c1a-3000-4d01-8f01-400000000001",
+      title: "Last light on the coast road",
+      src: "images/photo-coast.jpg",
+      latitude: 36.2704,
+      longitude: -121.8081,
+      mood: "golden-hour",
+      createdAt: now,
+      meta: {
+        route: "Big Sur · Hwy 1",
+        distanceKm: 412.6,
+        topSpeedKmh: 118,
+        weather: "golden-hour",
+        clock: "19:24",
+        latitude: 36.2704,
+        longitude: -121.8081,
+        driver: "Mika Aoyama",
+        vehicle: "gt",
+        camera: "Chase cam",
+        mood: "golden-hour",
+      },
+    },
+    {
+      id: "0f7b2c1a-3001-4d02-8f02-400000000002",
+      title: "Dawn over the pass",
+      src: "images/photo-pass.jpg",
+      latitude: 46.7287,
+      longitude: 8.4511,
+      mood: "mist",
+      createdAt: now,
+      meta: {
+        route: "Susten Pass",
+        distanceKm: 88.2,
+        topSpeedKmh: 92,
+        weather: "mist",
+        clock: "06:12",
+        latitude: 46.7287,
+        longitude: 8.4511,
+        driver: "Ólafur Reynis",
+        vehicle: "offroad",
+        camera: "Cockpit",
+        mood: "mist",
+      },
+    },
+  ];
+  for (const photo of photos) store.photos.set(photo.id, photo);
 }
 
 export function getMemoryLobbyState(
@@ -263,6 +316,27 @@ export function dispatchMemoryAction(action: Action): ActionResponse {
         p.telemetry = action.telemetry;
         p.updatedAt = now;
       }
+      break;
+    }
+
+    case "react": {
+      if (!reactionLimiter.check(`react:${action.playerId}`)) {
+        return { ok: false, error: "A little breathing room — try reacting again in a minute." };
+      }
+      const created = createMemoryReaction(action);
+      if (!created.ok) return created;
+      // A reaction is a broadcast to every traveller, never a private reply.
+      publishMemoryReaction(created.item);
+      return { ok: true, reaction: created.item };
+    }
+
+    case "startLeg": {
+      openMemoryLeg(action);
+      break;
+    }
+
+    case "endLeg": {
+      closeMemoryLeg(action);
       break;
     }
 
@@ -433,23 +507,12 @@ export function dispatchMemoryAction(action: Action): ActionResponse {
     }
 
     case "addPhoto": {
-      const id = makeId();
-      store.photos.set(id, {
-        id,
-        title: action.title,
-        src: action.src,
-        latitude: action.latitude,
-        longitude: action.longitude,
-        mood: action.mood,
-        createdAt: now,
-        meta: action.meta ?? null,
-        caption: action.meta ? formatCaption(action.meta) : `${action.title} · ${action.mood}`,
-      });
+      addMemoryPhoto(action);
       break;
     }
 
     case "removePhoto": {
-      store.photos.delete(action.id);
+      removeMemoryPhoto(action.id);
       break;
     }
 
@@ -476,4 +539,46 @@ export function dispatchMemoryAction(action: Action): ActionResponse {
   const state = getMemoryLobbyState();
   bus.publish("lobby", state);
   return { ok: true, state };
+}
+
+/* ------------------------------------------------------------------ */
+/* Photos — shared by the in-memory dispatch and the DB-death fallback  */
+/* ------------------------------------------------------------------ */
+
+export type PhotoInsert = {
+  title: string;
+  src: string;
+  latitude: number;
+  longitude: number;
+  mood: string;
+  meta?: PhotoMeta | null;
+};
+
+/** Store a captured or added photograph in the memory lobby. */
+export function addMemoryPhoto(input: PhotoInsert): PhotoRecord {
+  ensureMemorySeed();
+  const photo: PhotoRecord = {
+    id: makeId(),
+    title: input.title,
+    src: input.src,
+    latitude: input.latitude,
+    longitude: input.longitude,
+    mood: input.mood,
+    createdAt: new Date().toISOString(),
+    meta: input.meta ?? null,
+    caption: input.meta ? formatCaption(input.meta) : `${input.title} · ${input.mood}`,
+  };
+  getStore().photos.set(photo.id, photo);
+  return photo;
+}
+
+export function removeMemoryPhoto(id: string): void {
+  ensureMemorySeed();
+  getStore().photos.delete(id);
+}
+
+/** Look up a memory photo by id — used by the image proxy when offline. */
+export function getMemoryPhoto(id: string): PhotoRecord | undefined {
+  ensureMemorySeed();
+  return getStore().photos.get(id);
 }

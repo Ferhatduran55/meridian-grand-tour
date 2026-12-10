@@ -8,6 +8,8 @@ import {
   type RoadbookInput,
 } from "@/lib/roadbook";
 import { queryString } from "@/lib/api";
+import { readOrNull } from "@/lib/db-fallback";
+import { fallbackRoadbookInput } from "@/lib/world-fallback";
 
 export const dynamic = "force-dynamic";
 
@@ -22,13 +24,40 @@ export async function GET(request: Request) {
   const playerId = queryString(url, "playerId", "");
   const asText = url.searchParams.get("format") === "text";
 
-  const [legRows, photoRows, pinRows, playerRows, noteRows] = await Promise.all([
-    db.select().from(tripLegs).orderBy(desc(tripLegs.startedAt)),
-    db.select().from(tripPhotos).orderBy(desc(tripPhotos.createdAt)),
-    db.select().from(waypoints),
-    db.select().from(players),
-    db.select().from(annotations).orderBy(desc(annotations.createdAt)),
-  ]);
+  const rows = await readOrNull(() =>
+    Promise.all([
+      db.select().from(tripLegs).orderBy(desc(tripLegs.startedAt)),
+      db.select().from(tripPhotos).orderBy(desc(tripPhotos.createdAt)),
+      db.select().from(waypoints),
+      db.select().from(players),
+      db.select().from(annotations).orderBy(desc(annotations.createdAt)),
+    ]),
+  );
+
+  // No database: build the same roadbook from the seeded world.
+  if (!rows) {
+    const input = fallbackRoadbookInput(playerId);
+    const text = formatRoadbook(input);
+    if (asText) {
+      return new Response(text, {
+        headers: {
+          "content-type": "text/plain; charset=utf-8",
+          "content-disposition": 'attachment; filename="meridian-roadbook.txt"',
+        },
+      });
+    }
+    return Response.json(
+      {
+        ok: true,
+        summary: roadbookSummary(input),
+        entries: roadbookEntries(input).slice(-40),
+        text,
+      },
+      { headers: { "cache-control": "no-store, max-age=0" } },
+    );
+  }
+
+  const [legRows, photoRows, pinRows, playerRows, noteRows] = rows;
 
   const mine = <T extends { playerId: string | null }>(rows: T[]): T[] =>
     playerId ? rows.filter((row) => row.playerId === playerId) : rows;

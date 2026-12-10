@@ -8,6 +8,8 @@ import {
 } from "@/lib/reaction-feed";
 import { isReaction } from "@/lib/social";
 import { queryNumber } from "@/lib/api";
+import { readWithFallback } from "@/lib/db-fallback";
+import { fallbackReactionFeed } from "@/lib/reaction-feed-memory";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -32,7 +34,10 @@ export async function GET(request: Request) {
   const filter: ReactionFilter = { kind, targetType: type };
   const limit = Math.min(REACTION_MAX_PAGE_SIZE, Math.max(1, Math.floor(queryNumber(url, "limit", REACTION_PAGE_SIZE))));
   try {
-    const page = await listReactionFeed({ filter, limit, before });
+    const page = await readWithFallback(
+      () => listReactionFeed({ filter, limit, before }),
+      () => fallbackReactionFeed(filter, limit, before),
+    );
     return Response.json({ ok: true, ...page }, { headers: { "cache-control": "no-store, max-age=0" } });
   } catch (error) {
     console.error("[meridian] reaction feed read failed", error);

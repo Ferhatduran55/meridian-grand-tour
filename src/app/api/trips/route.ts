@@ -2,6 +2,8 @@ import { db } from "@/db";
 import { players, tripLegs } from "@/db/schema";
 import { desc } from "drizzle-orm";
 import type { TripSummary, WorldBoardEntry } from "@/lib/types";
+import { readOrNull } from "@/lib/db-fallback";
+import { fallbackTrips } from "@/lib/world-fallback";
 
 export const dynamic = "force-dynamic";
 
@@ -15,10 +17,18 @@ export async function GET(request: Request) {
   const playerId = url.searchParams.get("playerId");
   const limit = Math.min(40, Number(url.searchParams.get("limit") ?? 12) || 12);
 
-  const [allLegs, playerRows] = await Promise.all([
-    db.select().from(tripLegs).orderBy(desc(tripLegs.startedAt)),
-    db.select().from(players),
-  ]);
+  const rows = await readOrNull(() =>
+    Promise.all([
+      db.select().from(tripLegs).orderBy(desc(tripLegs.startedAt)),
+      db.select().from(players),
+    ]),
+  );
+  if (!rows) {
+    return Response.json(fallbackTrips(playerId, limit), {
+      headers: { "cache-control": "no-store, max-age=0" },
+    });
+  }
+  const [allLegs, playerRows] = rows;
   const names = new Map(playerRows.map((p) => [p.id, p.handle]));
 
   const legs = allLegs.slice(0, limit).map((leg) => ({

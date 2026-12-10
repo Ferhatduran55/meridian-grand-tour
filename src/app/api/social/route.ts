@@ -10,6 +10,7 @@ import { queryNumber, queryString } from "@/lib/api";
 import { db } from "@/db";
 import { players, reactions, roomSeats } from "@/db/schema";
 import { desc } from "drizzle-orm";
+import { readOrNull } from "@/lib/db-fallback";
 
 export const dynamic = "force-dynamic";
 
@@ -25,11 +26,16 @@ export async function GET(request: Request) {
   const waved = url.searchParams.get("waved") !== "0";
   const since = queryNumber(url, "since", 3000);
 
-  const [reactionRows, playerRows, seatRows] = await Promise.all([
-    db.select().from(reactions).orderBy(desc(reactions.createdAt)).limit(200),
-    db.select().from(players),
-    db.select().from(roomSeats),
-  ]);
+  const rows = await readOrNull(() =>
+    Promise.all([
+      db.select().from(reactions).orderBy(desc(reactions.createdAt)).limit(200),
+      db.select().from(players),
+      db.select().from(roomSeats),
+    ]),
+  );
+
+  // No database: keep the inspector answering with an empty world feed.
+  const [reactionRows, playerRows, seatRows] = rows ?? [[], [], []];
 
   const names = new Map(playerRows.map((p) => [p.id, p.handle]));
   const kinds = reactionRows.map((row) => row.kind);

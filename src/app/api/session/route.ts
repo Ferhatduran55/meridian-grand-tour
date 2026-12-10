@@ -7,6 +7,8 @@ import {
   sessionSummary,
   STALE_TTL_MS,
 } from "@/lib/session";
+import { readOrNull } from "@/lib/db-fallback";
+import { fallbackSessionSummary } from "@/lib/world-fallback";
 
 export const dynamic = "force-dynamic";
 
@@ -19,32 +21,34 @@ export const dynamic = "force-dynamic";
 export async function GET(request: Request) {
   const url = new URL(request.url);
 
-  const [playerRows, roomRows, seatRows, requestRows] = await Promise.all([
-    db.select().from(players),
-    db.select().from(vehicleRooms),
-    db.select().from(roomSeats),
-    db.select().from(rideRequests),
-  ]);
+  const input = await readOrNull(async () => {
+    const [playerRows, roomRows, seatRows, requestRows] = await Promise.all([
+      db.select().from(players),
+      db.select().from(vehicleRooms),
+      db.select().from(roomSeats),
+      db.select().from(rideRequests),
+    ]);
 
-  const seatCounts = new Map<string, number>();
-  for (const seat of seatRows) {
-    seatCounts.set(seat.roomId, (seatCounts.get(seat.roomId) ?? 0) + 1);
-  }
+    const seatCounts = new Map<string, number>();
+    for (const seat of seatRows) {
+      seatCounts.set(seat.roomId, (seatCounts.get(seat.roomId) ?? 0) + 1);
+    }
 
-  const input = {
-    players: playerRows.map((p) => ({
-      id: p.id,
-      updatedAt: p.updatedAt.getTime(),
-      isLocal: p.isLocal,
-      isNpc: p.isNpc,
-    })),
-    rooms: roomRows.map((r) => ({
-      id: r.id,
-      seatCount: seatCounts.get(r.id) ?? 0,
-      updatedAt: r.updatedAt.getTime(),
-    })),
-    requests: requestRows.map((r) => ({ id: r.id, roomId: r.roomId })),
-  };
+    return {
+      players: playerRows.map((p) => ({
+        id: p.id,
+        updatedAt: p.updatedAt.getTime(),
+        isLocal: p.isLocal,
+        isNpc: p.isNpc,
+      })),
+      rooms: roomRows.map((r) => ({
+        id: r.id,
+        seatCount: seatCounts.get(r.id) ?? 0,
+        updatedAt: r.updatedAt.getTime(),
+      })),
+      requests: requestRows.map((r) => ({ id: r.id, roomId: r.roomId })),
+    };
+  });
 
   const seatParam = url.searchParams.get("seat");
   const takenParam = url.searchParams.get("taken");
@@ -58,8 +62,8 @@ export async function GET(request: Request) {
     {
       ok: true,
       ttlMs: STALE_TTL_MS,
-      summary: sessionSummary(input),
-      reapPlan: reapPlan(input).slice(0, 12),
+      summary: input ? sessionSummary(input) : fallbackSessionSummary(),
+      reapPlan: input ? reapPlan(input).slice(0, 12) : [],
       seatClaim: seat,
       switchBudget: profileSwitchAllowed(
         (url.searchParams.get("switches") ?? "").split(",").filter(Boolean).map(Number),

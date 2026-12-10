@@ -2,6 +2,8 @@ import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { tripPhotos } from "@/db/schema";
 import { isUuid } from "@/lib/reaction-feed";
+import { readOrNull, usingDatabase } from "@/lib/db-fallback";
+import { getMemoryPhoto } from "@/lib/lobby-memory";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -14,7 +16,12 @@ export async function GET(request: Request) {
   const id = new URL(request.url).searchParams.get("id");
   if (!isUuid(id)) return Response.json({ error: "Invalid photo id." }, { status: 400 });
 
-  const [photo] = await db.select({ src: tripPhotos.src }).from(tripPhotos).where(eq(tripPhotos.id, id)).limit(1);
+  const stored = await readOrNull(async () => {
+    const [row] = await db.select({ src: tripPhotos.src }).from(tripPhotos).where(eq(tripPhotos.id, id)).limit(1);
+    return row ?? null;
+  });
+  // No database: the seeded and freshly captured photographs live in memory.
+  const photo = stored ?? (await usingDatabase() ? null : getMemoryPhoto(id) ?? null);
   if (!photo) return Response.json({ error: "Photo not found." }, { status: 404 });
 
   if (/^images\/[a-z0-9_./-]+$/i.test(photo.src) && !photo.src.includes("..")) {
