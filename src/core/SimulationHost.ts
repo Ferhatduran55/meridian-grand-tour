@@ -812,8 +812,17 @@ export class SimulationHost {
     let totalLift = 0;
     for (let i = 0; i < 4; i++) {
       const groundY = this.tmpCornerHeights[i];
-      const compression = THREE.MathUtils.clamp(groundY + restLength - (pos.y + restLength), 0, restLength);
-      const compVel = (compression - this.prevWheelComp[i]) / dt;
+      // Compression reduces to groundY - pos.y: root.position.y is the contact
+      // plane (wheel radius sits above it), so positive compression means ground
+      // is above the body and pushes it up.
+      const compression = THREE.MathUtils.clamp(groundY - pos.y, 0, restLength);
+      // Clamp the compression rate before it feeds the damper. An unclamped
+      // compVel spikes on impact and the damper term launches velY upward, which
+      // is what made the car bounce like a ball: the launch outruns the ground
+      // snap on the next step.
+      const rawCompVel = (compression - this.prevWheelComp[i]) / dt;
+      const compVelLimit = restLength * 6 / Math.max(dt, 1e-4);
+      const compVel = THREE.MathUtils.clamp(rawCompVel, -compVelLimit, compVelLimit);
       this.prevWheelComp[i] = compression;
       const force = Math.max(0, springK * compression + damperC * compVel);
       totalLift += force * 0.25;
@@ -822,14 +831,25 @@ export class SimulationHost {
     const avgGroundY =
       (this.tmpCornerHeights[0] + this.tmpCornerHeights[1] + this.tmpCornerHeights[2] + this.tmpCornerHeights[3]) * 0.25;
 
-    this.velY += (-9.81 + totalLift) * dt;
+    // Integrate vertical velocity with hard upward/downward clamps so an impact
+    // transient can never launch the body into the air and rebound.
+    this.velY = THREE.MathUtils.clamp(
+      this.velY + (-9.81 + totalLift) * dt,
+      -14.0,
+      2.4,
+    );
     pos.y += this.velY * dt;
 
     if (pos.y <= avgGroundY + 0.02) {
+      // Pin to the contact plane and kill any upward velocity that would cause a
+      // rebound; strongly damp residual downward motion so the body settles.
       pos.y = avgGroundY;
-      if (this.velY < 0) this.velY = 0;
-    } else if (pos.y > avgGroundY + 0.35 && this.velY > 0) {
-      this.velY *= Math.exp(-8 * dt);
+      if (this.velY > 0) this.velY = 0;
+      else this.velY *= Math.exp(-30 * dt);
+    } else if (this.velY > 0) {
+      // Airborne and rising: gentle damping so a bump can lift slightly but the
+      // body still descends under gravity instead of oscillating.
+      this.velY *= Math.exp(-4 * dt);
     }
 
     const frontY = (this.tmpCornerHeights[0] + this.tmpCornerHeights[1]) * 0.5;
@@ -837,8 +857,13 @@ export class SimulationHost {
     const leftY = (this.tmpCornerHeights[0] + this.tmpCornerHeights[2]) * 0.5;
     const rightY = (this.tmpCornerHeights[1] + this.tmpCornerHeights[3]) * 0.5;
 
+    // The vehicle's local frame is forward = -Z, right = +X (nose at front = -l/2).
+    // A positive YXZ roll rotates the +X (right) side DOWN, so ground higher on the
+    // LEFT (leftY > rightY) must feed a NEGATIVE roll to raise the left side. The raw
+    // atan2(leftY-rightY) is therefore negated. Pitch already matches (frontY>rearY
+    // -> nose up -> positive pitch in YXZ).
     const targetRoadPitch = Math.atan2(frontY - rearY, hl * 2);
-    const targetRoadRoll = Math.atan2(leftY - rightY, hw * 2);
+    const targetRoadRoll = -Math.atan2(leftY - rightY, hw * 2);
     this.roadPitch += (targetRoadPitch - this.roadPitch) * Math.min(1, dt * 14);
     this.roadRoll += (targetRoadRoll - this.roadRoll) * Math.min(1, dt * 14);
 
