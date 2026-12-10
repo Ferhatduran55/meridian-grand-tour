@@ -60,6 +60,8 @@ export default function App() {
 
   const [telemetry, setTelemetry] = useState<VehicleTelemetry | null>(null);
   const [carSync, setCarSync] = useState<CarSyncState | null>(null);
+  // YouTube `start` offset frozen at cast time — reading the network ref during render is banned.
+  const [carSyncStartSec, setCarSyncStartSec] = useState(0);
   const [cameraMode, setCameraMode] = useState<HostCameraMode>("chase");
   const [phoneOpen, setPhoneOpen] = useState(false);
   const [phoneMounted, setPhoneMounted] = useState(true);
@@ -124,7 +126,10 @@ export default function App() {
       setHeadlightsOn(t.headlights);
       setHazardsOn(t.turnSignal === "hazard");
     });
-    const unsubSync = EventBus.on("carsync:update", (c) => setCarSync(c));
+    const unsubSync = EventBus.on("carsync:update", (c) => {
+      setCarSync(c);
+      setCarSyncStartSec(Math.floor(net.getDriftCorrectedSeconds()));
+    });
     const unsubPhone = EventBus.on("phone:toggle", ({ open, mounted }) => {
       setPhoneOpen(open);
       setPhoneMounted(mounted);
@@ -297,7 +302,7 @@ export default function App() {
           {carSync?.videoId ? (
             <iframe
               className="h-full w-full rounded-2xl"
-              src={`https://www.youtube.com/embed/${encodeURIComponent(carSync.videoId)}?autoplay=${carSync.playing ? 1 : 0}&start=${Math.floor(netRef.current?.getDriftCorrectedSeconds() ?? 0)}`}
+              src={`https://www.youtube.com/embed/${encodeURIComponent(carSync.videoId)}?autoplay=${carSync.playing ? 1 : 0}&start=${carSyncStartSec}`}
               title="CarSync Infotainment"
               allow="autoplay; encrypted-media"
             />
