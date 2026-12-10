@@ -564,6 +564,7 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
   for (let z = 0; z < divisions; z++)
     for (let x = 0; x < divisions; x++) {
       const i = z * (divisions + 1) + x;
+      // CCW as seen from above -> computeVertexNormals() yields +Y normals.
       terrain.indices.push(
         i,
         i + divisions + 1,
@@ -595,6 +596,7 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
           pz = ((z + 0.5) / count - 0.5) * span;
         if (Math.hypot(px, pz) < 1650) continue;
         const i = z * (count + 1) + x;
+        // Same upward (CCW from above) winding as the terrain grid.
         background.indices.push(
           i,
           i + count + 1,

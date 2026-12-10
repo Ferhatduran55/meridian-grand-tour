@@ -113,7 +113,11 @@ export class MacroHorizonShell {
           vec3 mieHaze = mix(uHorizonColor, uSunColor, pow(sunAlign, 4.0) * 0.55);
           vec3 aerialSky = mix(mieHaze, uSkyTopColor, clamp(macroView.y * 1.4, 0.0, 1.0));
           float aerialFactor = 1.0 - exp(-macroDist * max(0.00006, uMacroFogDensity * 0.22));
-          gl_FragColor.rgb = mix(gl_FragColor.rgb, aerialSky, clamp(aerialFactor, 0.0, 0.94));`,
+          // Cap well below 1.0: mixing the full shell toward the horizon haze turned
+          // the 24km-radius disc into a solid brown mass (especially in golden hour,
+          // where uHorizonColor is brown). Fade to sky instead so the distant terrain
+          // reads as a horizon silhouette rather than a flat brown wall.
+          gl_FragColor.rgb = mix(gl_FragColor.rgb, aerialSky, clamp(aerialFactor, 0.0, 0.6));`,
         );
     };
 
