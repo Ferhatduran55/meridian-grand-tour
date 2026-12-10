@@ -28,6 +28,12 @@ import { MinimapCanvas } from "@/components/MinimapCanvas";
 
 export interface PhoneOSProps {
   getRoadLanes?: () => TrafficLaneSpline[];
+  getBuildings?: () => Array<{
+    minX: number;
+    minZ: number;
+    maxX: number;
+    maxZ: number;
+  }>;
   onTeleport?: (coord: GeoCoordinate) => void;
   onCapturePhoto?: () => void;
   onCastYoutube?: (videoId: string, title: string, playing: boolean) => void;
@@ -60,6 +66,7 @@ const EMPTY_LANES = (): TrafficLaneSpline[] => [];
  */
 export function PhoneOS({
   getRoadLanes = EMPTY_LANES,
+  getBuildings,
   onTeleport,
   onCapturePhoto,
   onCastYoutube,
@@ -105,6 +112,7 @@ export function PhoneOS({
             <MinimapCanvas
               telemetry={telemetry}
               getRoadLanes={getRoadLanes}
+              getBuildings={getBuildings}
               width={286}
               height={196}
               rangeMeters={360}

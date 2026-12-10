@@ -372,6 +372,7 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
             isBridge: lane.surfaceType === "bridge",
           };
         }),
+        buildings: payload.buildings,
       });
       this.telemetry.lastError = null;
     } catch (error) {
@@ -486,6 +487,13 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
       };
     });
 
+    const buildings = baked.buildings.map((b) => ({
+      minX: b.minX + group.position.x,
+      minZ: b.minZ + group.position.z,
+      maxX: b.maxX + group.position.x,
+      maxZ: b.maxZ + group.position.z,
+    }));
+
     return {
       chunkKey: baked.key,
       group,
@@ -493,6 +501,7 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
       colliderIndices: baked.colliderIndices,
       surfaceType: "asphalt",
       trafficLanes,
+      buildings,
     };
   }
 
@@ -566,6 +575,26 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
       }
     }
     return lanes;
+  }
+
+  getLoadedBuildings(): Array<{
+    minX: number;
+    minZ: number;
+    maxX: number;
+    maxZ: number;
+  }> {
+    const buildings: Array<{
+      minX: number;
+      minZ: number;
+      maxX: number;
+      maxZ: number;
+    }> = [];
+    for (const chunk of this.chunks.values()) {
+      for (const b of chunk.buildings) {
+        buildings.push(b);
+      }
+    }
+    return buildings;
   }
 
   getNearestRoadSpawn(

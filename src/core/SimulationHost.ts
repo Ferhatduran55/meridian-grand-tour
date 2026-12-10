@@ -335,6 +335,15 @@ export class SimulationHost {
     return this.worldEngine.getLoadedRoadLanes?.() ?? [];
   }
 
+  getLoadedBuildings(): Array<{
+    minX: number;
+    minZ: number;
+    maxX: number;
+    maxZ: number;
+  }> {
+    return this.worldEngine.getLoadedBuildings?.() ?? [];
+  }
+
   async setVehicleArchetype(archetype: VehicleArchetypeId, paintHex?: string): Promise<void> {
     this.currentArchetype = archetype;
     if (paintHex) this.currentPaintHex = paintHex;
@@ -759,20 +768,36 @@ export class SimulationHost {
     let vLateral = this.velX * rightX + this.velZ * rightZ;
     this.prevForwardSpeedMs = vForward;
 
-    // 2. Longitudinal drive / brake / rolling resistance
+    const pos = this.vehicle.root.position;
+
+    // Determine airborne state from the ground directly beneath the car. When
+    // airborne the car is a free body: it keeps its launch velocity and
+    // orientation, gravity is the only force, and throttle / brake / steering
+    // have no effect (no air control, no braking in the air). It continues from
+    // wherever it left the ground, at whatever angle, with whatever momentum.
+    const groundCenterY = this.sampleGroundAt(pos.x, pos.y, pos.z);
+    const airborne = pos.y > groundCenterY + 0.06;
+
+    // 2. Longitudinal drive / brake / rolling resistance (no effect while airborne)
     const accel = throttle * 13.5 - brake * 20.0 - handbrake * 26.0 * Math.sign(vForward || 1);
     const aeroDrag = vForward * Math.abs(vForward) * 0.0028 + vForward * 0.11;
-    vForward = THREE.MathUtils.clamp(vForward + (accel - aeroDrag) * dt, -14, 58);
-    if (Math.abs(vForward) < 0.08 && throttle === 0 && brake === 0) {
+    vForward = airborne
+      ? vForward
+      : THREE.MathUtils.clamp(vForward + (accel - aeroDrag) * dt, -14, 58);
+    if (!airborne && Math.abs(vForward) < 0.08 && throttle === 0 && brake === 0) {
       vForward = 0;
     }
 
-    // 3. Speed-sensitive steering & strong exponential lateral tire grip
+    // 3. Speed-sensitive steering & strong exponential lateral tire grip (no effect while airborne)
     const speedRatio = Math.min(1, Math.abs(vForward) / 40);
     const steerRate = THREE.MathUtils.lerp(9.5, 4.4, speedRatio);
-    this.steering += (steerInput - this.steering) * Math.min(1, dt * steerRate);
+    this.steering += airborne
+      ? 0
+      : (steerInput - this.steering) * Math.min(1, dt * steerRate);
     const maxSteerAngle = THREE.MathUtils.lerp(0.56, 0.22, speedRatio);
-    const turnRate = (vForward / 2.68) * Math.sin(this.steering * maxSteerAngle) * 0.85;
+    const turnRate = airborne
+      ? 0
+      : (vForward / 2.68) * Math.sin(this.steering * maxSteerAngle) * 0.85;
     this.yawRad += turnRate * dt;
 
     const lateralGrip = handbrake > 0 ? 4.0 : 10.5;
@@ -789,7 +814,6 @@ export class SimulationHost {
     this.velZ = nextForwardZ * vForward + nextRightZ * vLateral;
     this.forwardSpeedMs = vForward;
 
-    const pos = this.vehicle.root.position;
     pos.x += this.velX * dt;
     pos.z += this.velZ * dt;
 
@@ -831,25 +855,41 @@ export class SimulationHost {
     const avgGroundY =
       (this.tmpCornerHeights[0] + this.tmpCornerHeights[1] + this.tmpCornerHeights[2] + this.tmpCornerHeights[3]) * 0.25;
 
-    // Integrate vertical velocity with hard upward/downward clamps so an impact
-    // transient can never launch the body into the air and rebound.
-    this.velY = THREE.MathUtils.clamp(
-      this.velY + (-9.81 + totalLift) * dt,
-      -14.0,
-      2.4,
-    );
-    pos.y += this.velY * dt;
+    if (airborne) {
+      // Free flight: gravity is the only force. The car keeps its launch
+      // orientation (roadPitch / roadRoll / yawRad are left untouched) and its
+      // horizontal velocity; there is no ground snap, no suspension lift, and no
+      // air control. A landing snaps back to the ground and resumes driving.
+      this.velY = THREE.MathUtils.clamp(this.velY + (-9.81) * dt, -16.0, 6.0);
+      pos.y += this.velY * dt;
+      if (pos.y <= avgGroundY + 0.02) {
+        // Touch down: pin to the ground, kill the impact velocity, and reset the
+        // suspension state so the next grounded frame starts clean.
+        pos.y = avgGroundY;
+        if (this.velY < 0) this.velY = 0;
+        this.prevWheelComp.fill(0);
+      }
+    } else {
+      // Integrate vertical velocity with hard upward/downward clamps so an
+      // impact transient can never launch the body into the air and rebound.
+      this.velY = THREE.MathUtils.clamp(
+        this.velY + (-9.81 + totalLift) * dt,
+        -14.0,
+        2.4,
+      );
+      pos.y += this.velY * dt;
 
-    if (pos.y <= avgGroundY + 0.02) {
-      // Pin to the contact plane and kill any upward velocity that would cause a
-      // rebound; strongly damp residual downward motion so the body settles.
-      pos.y = avgGroundY;
-      if (this.velY > 0) this.velY = 0;
-      else this.velY *= Math.exp(-30 * dt);
-    } else if (this.velY > 0) {
-      // Airborne and rising: gentle damping so a bump can lift slightly but the
-      // body still descends under gravity instead of oscillating.
-      this.velY *= Math.exp(-4 * dt);
+      if (pos.y <= avgGroundY + 0.02) {
+        // Pin to the contact plane and kill any upward velocity that would cause a
+        // rebound; strongly damp residual downward motion so the body settles.
+        pos.y = avgGroundY;
+        if (this.velY > 0) this.velY = 0;
+        else this.velY *= Math.exp(-30 * dt);
+      } else if (this.velY > 0) {
+        // Airborne and rising: gentle damping so a bump can lift slightly but the
+        // body still descends under gravity instead of oscillating.
+        this.velY *= Math.exp(-4 * dt);
+      }
     }
 
     const frontY = (this.tmpCornerHeights[0] + this.tmpCornerHeights[1]) * 0.5;
@@ -862,21 +902,40 @@ export class SimulationHost {
     // LEFT (leftY > rightY) must feed a NEGATIVE roll to raise the left side. The raw
     // atan2(leftY-rightY) is therefore negated. Pitch already matches (frontY>rearY
     // -> nose up -> positive pitch in YXZ).
-    const targetRoadPitch = Math.atan2(frontY - rearY, hl * 2);
-    const targetRoadRoll = -Math.atan2(leftY - rightY, hw * 2);
-    this.roadPitch += (targetRoadPitch - this.roadPitch) * Math.min(1, dt * 14);
-    this.roadRoll += (targetRoadRoll - this.roadRoll) * Math.min(1, dt * 14);
+    // While airborne the orientation is frozen at the launch angle, so the road
+    // pitch/roll only track the ground when the wheels are on it.
+    if (!airborne) {
+      const targetRoadPitch = Math.atan2(frontY - rearY, hl * 2);
+      const targetRoadRoll = -Math.atan2(leftY - rightY, hw * 2);
+      this.roadPitch += (targetRoadPitch - this.roadPitch) * Math.min(1, dt * 14);
+      this.roadRoll += (targetRoadRoll - this.roadRoll) * Math.min(1, dt * 14);
+    }
 
-    // Keep vehicle.root grounded to road plane so wheels never lift off asphalt
+    // Keep vehicle.root aligned to the (launch or road) orientation
     this.tmpEuler.set(this.roadPitch, this.yawRad, this.roadRoll, "YXZ");
     this.vehicle.root.quaternion.setFromEuler(this.tmpEuler);
 
-    // Apply damped visual body squat/dive & cornering roll exclusively to visual body sub-groups
-    const longAccel = (vForward - this.prevForwardSpeedMs) / dt;
-    const targetBodyPitch = THREE.MathUtils.clamp(longAccel * 0.0032, -0.04, 0.04);
-    const targetBodyRoll = THREE.MathUtils.clamp(-turnRate * vForward * 0.0042, -0.055, 0.055);
-    this.bodyPitch += (targetBodyPitch - this.bodyPitch) * Math.min(1, dt * 10);
-    this.bodyRoll += (targetBodyRoll - this.bodyRoll) * Math.min(1, dt * 10);
+    // Apply damped visual body squat/dive & cornering roll exclusively to visual
+    // body sub-groups. The roll is proportional to lateral acceleration
+    // (vForward * turnRate): a left turn (turnRate > 0) pushes the car outward
+    // to the right, which is a POSITIVE YXZ roll (right side down). The previous
+    // sign was inverted and the magnitude (~3°) was imperceptible, so the car
+    // looked like it never banked. A free-flying car shouldn't squat, so the
+    // body lean relaxes toward zero while airborne.
+    if (!airborne) {
+      const longAccel = (vForward - this.prevForwardSpeedMs) / dt;
+      const targetBodyPitch = THREE.MathUtils.clamp(longAccel * 0.004, -0.05, 0.05);
+      const targetBodyRoll = THREE.MathUtils.clamp(
+        turnRate * vForward * 0.012,
+        -0.22,
+        0.22,
+      );
+      this.bodyPitch += (targetBodyPitch - this.bodyPitch) * Math.min(1, dt * 10);
+      this.bodyRoll += (targetBodyRoll - this.bodyRoll) * Math.min(1, dt * 10);
+    } else {
+      this.bodyPitch += (0 - this.bodyPitch) * Math.min(1, dt * 8);
+      this.bodyRoll += (0 - this.bodyRoll) * Math.min(1, dt * 8);
+    }
     for (const part of this.bodyLeanTargets) {
       part.rotation.x = this.bodyPitch;
       part.rotation.z = this.bodyRoll;

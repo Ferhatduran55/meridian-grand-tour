@@ -155,6 +155,13 @@ export default function App() {
     return hostRef.current?.getLoadedRoadLanes() ?? [];
   }, []);
 
+  const getBuildings = useCallback(
+    (): Array<{ minX: number; minZ: number; maxX: number; maxZ: number }> => {
+      return hostRef.current?.getLoadedBuildings() ?? [];
+    },
+    [],
+  );
+
   const handleIgnition = useCallback(async (place: Place) => {
     setSelectedPlace(place);
     setStudioOpen(false);
@@ -169,6 +176,7 @@ export default function App() {
   const renderPhoneOS = () => (
     <PhoneOS
       getRoadLanes={getRoadLanes}
+      getBuildings={getBuildings}
       onTeleport={(coord) => {
         void hostRef.current?.teleportTo(coord);
       }}
@@ -255,6 +263,7 @@ export default function App() {
           hazardsOn={hazardsOn}
           settingsOpen={settingsOpen}
           getRoadLanes={getRoadLanes}
+          getBuildings={getBuildings}
           onCycleCamera={() => {
             if (hostRef.current) setCameraMode(hostRef.current.cycleCameraMode());
           }}

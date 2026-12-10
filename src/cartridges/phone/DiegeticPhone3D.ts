@@ -21,6 +21,7 @@ export class DiegeticPhone3D {
 
   private phoneElement: HTMLElement;
   private infotainmentElement: HTMLElement;
+  private screenPlane: THREE.Mesh;
   private vehicleRoot: THREE.Object3D | null = null;
   private phoneAnchor: THREE.Object3D | null = null;
   private infotainmentAnchor: THREE.Object3D | null = null;
@@ -59,9 +60,9 @@ export class DiegeticPhone3D {
     this.phoneGroup.add(bodyMesh);
 
     const screenMat = new THREE.MeshBasicMaterial({ color: 0x05070a });
-    const screenPlane = new THREE.Mesh(new THREE.PlaneGeometry(0.068, 0.146), screenMat);
-    screenPlane.position.z = 0.004;
-    this.phoneGroup.add(screenPlane);
+    this.screenPlane = new THREE.Mesh(new THREE.PlaneGeometry(0.068, 0.146), screenMat);
+    this.screenPlane.position.z = 0.004;
+    this.phoneGroup.add(this.screenPlane);
 
     // CSS3DObject for interactive React PhoneOS (320x680px -> 0.068x0.146m)
     this.phoneCssObject = new CSS3DObject(phoneElement);
@@ -94,6 +95,18 @@ export class DiegeticPhone3D {
     this.phoneElement.style.pointerEvents = this.isOpen && inCockpit ? "auto" : "none";
     this.infotainmentElement.style.pointerEvents =
       (this.isOpen && inCockpit) || this.cameraMode === "infotainmentFocus" ? "auto" : "none";
+    this.syncVisibility();
+  }
+
+  /**
+   * The opaque black screen-plane mesh represents the phone's off-state; the
+   * PhoneOS CSS3D layer is the on-state. Toggling them prevents the black plane
+   * from occluding the live OS (which looked like a black rectangle) and keeps
+   * the phone looking off when closed.
+   */
+  private syncVisibility(): void {
+    this.screenPlane.visible = !this.isOpen;
+    this.phoneCssObject.visible = this.isOpen;
   }
 
   attachToVehicle(vehicle: BuiltVehicleAsset, cssScene: THREE.Scene): void {
@@ -118,8 +131,17 @@ export class DiegeticPhone3D {
     if (!this.vehicleRoot || !this.phoneAnchor) return;
 
     const inCockpit = this.cameraMode === "driverEye" || this.cameraMode === "passengerEye";
-    const targetPull = this.isOpen && !this.isMounted && inCockpit ? 1 : 0;
+    const handheld = this.isOpen && !this.isMounted && inCockpit;
+    const targetPull = handheld ? 1 : 0;
     this.pullFactor += (targetPull - this.pullFactor) * Math.min(1, dt * 12);
+
+    // Hide the infotainment screen from outside the cabin (chase / 3rd-person)
+    // so it doesn't clutter the exterior view, and while the phone is handheld so
+    // it doesn't occlude the phone the player is holding. It stays visible in the
+    // cockpit (mounted) and when the camera is focused on it.
+    const showInfotainment =
+      this.cameraMode === "infotainmentFocus" || (inCockpit && !handheld);
+    this.infotainmentCssObject.visible = showInfotainment;
 
     this.vehicleRoot.updateMatrixWorld(true);
     camera.updateMatrixWorld(true);

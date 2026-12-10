@@ -105,6 +105,13 @@ export interface TrafficLaneSpline {
   surfaceType: SurfaceType;
 }
 
+export interface BuildingFootprint {
+  minX: number;
+  minZ: number;
+  maxX: number;
+  maxZ: number;
+}
+
 export interface WorldChunkPayload {
   chunkKey: string;
   group: THREE.Group;
@@ -112,6 +119,7 @@ export interface WorldChunkPayload {
   colliderIndices: Uint32Array;
   surfaceType: SurfaceType;
   trafficLanes: TrafficLaneSpline[];
+  buildings: BuildingFootprint[];
 }
 
 export interface IWorldMapEngine {
@@ -126,6 +134,7 @@ export interface IWorldMapEngine {
     localPos: THREE.Vector3,
   ) => { position: THREE.Vector3; yawRad: number } | null;
   getLoadedRoadLanes?: () => TrafficLaneSpline[];
+  getLoadedBuildings?: () => BuildingFootprint[];
   localToGeo: (localPos: THREE.Vector3) => GeoCoordinate;
   geoToLocal: (coord: GeoCoordinate) => THREE.Vector3;
   applyOriginShift: (delta: FloatingOriginDelta) => void;

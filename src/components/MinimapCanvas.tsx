@@ -6,6 +6,12 @@ import type { TrafficLaneSpline, VehicleTelemetry } from "@/contracts";
 export interface MinimapCanvasProps {
   telemetry: VehicleTelemetry | null;
   getRoadLanes: () => TrafficLaneSpline[];
+  getBuildings?: () => Array<{
+    minX: number;
+    minZ: number;
+    maxX: number;
+    maxZ: number;
+  }>;
   width?: number;
   height?: number;
   rangeMeters?: number;
@@ -14,13 +20,17 @@ export interface MinimapCanvasProps {
 
 /**
  * High-contrast live vector minimap.
- * Renders ONLY a clean dark landmass background (#141918) and live road vectors
- * (#e6dfd3 highways, #8b9590 local streets) sourced from WorldMapEngine's
- * loaded TrafficLaneSpline geometries, centered & rotated with the player vehicle.
+ * Renders a clean dark landmass background (#141918), live road vectors
+ * (#e6dfd3 highways, #8b9590 local streets) and building footprints
+ * (#3a4442), all sourced from WorldMapEngine's loaded chunk geometry.
+ * Everything is clipped to a range circle around the player so stale chunks
+ * left behind after moving don't smear the map, and the view is centered &
+ * rotated with the player vehicle.
  */
 export function MinimapCanvas({
   telemetry,
   getRoadLanes,
+  getBuildings,
   width = 240,
   height = 170,
   rangeMeters = 320,
@@ -58,7 +68,35 @@ export function MinimapCanvas({
     const cos = Math.cos(yaw);
     const sin = Math.sin(yaw);
 
-    // 2. Live OpenFreeMap / Overpass road vectors
+    // World-local -> canvas transform (vehicle-heading space)
+    const toCanvas = (wx: number, wz: number): [number, number] => {
+      const dx = wx - px;
+      const dz = wz - pz;
+      const lx = dx * cos - dz * sin;
+      const lz = dx * sin + dz * cos;
+      return [cx + lx * scale, cy + lz * scale];
+    };
+
+    // 2. Clip everything to the range circle so distant/stale chunks are hidden
+    const rangePx = rangeMeters * scale;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, rangePx, 0, Math.PI * 2);
+    ctx.clip();
+
+    // 3. Building footprints (drawn first, roads on top)
+    const buildings = getBuildings?.() ?? [];
+    ctx.fillStyle = "#3a4442";
+    for (const b of buildings) {
+      const [x0, z0] = toCanvas(b.minX, b.minZ);
+      const [x1, z1] = toCanvas(b.maxX, b.maxZ);
+      const w = Math.abs(x1 - x0);
+      const h = Math.abs(z1 - z0);
+      if (w <= 0 || h <= 0) continue;
+      ctx.fillRect(Math.min(x0, x1), Math.min(z0, z1), w, h);
+    }
+
+    // 4. Live road vectors
     const lanes = getRoadLanes();
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
@@ -73,13 +111,7 @@ export function MinimapCanvas({
       let started = false;
       for (let i = 0; i < lane.points.length; i++) {
         const pt = lane.points[i];
-        const dx = pt.x - px;
-        const dz = pt.z - pz;
-        // Vehicle local right = dx * cos - dz * sin; forward (-Z) = -(dx * sin + dz * cos)
-        const lx = dx * cos - dz * sin;
-        const lz = dx * sin + dz * cos;
-        const sx = cx + lx * scale;
-        const sy = cy + lz * scale;
+        const [sx, sy] = toCanvas(pt.x, pt.z);
         if (!started) {
           ctx.moveTo(sx, sy);
           started = true;
@@ -90,14 +122,16 @@ export function MinimapCanvas({
       ctx.stroke();
     }
 
-    // 3. Subtle range ring
+    ctx.restore(); // unclip
+
+    // 5. Subtle range ring
     ctx.strokeStyle = "rgba(230, 223, 211, 0.12)";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.arc(cx, cy, Math.min(width, height) * 0.42, 0, Math.PI * 2);
+    ctx.arc(cx, cy, rangePx, 0, Math.PI * 2);
     ctx.stroke();
 
-    // 4. Center player vehicle arrow
+    // 6. Center player vehicle arrow
     ctx.fillStyle = "#FFB25C";
     ctx.beginPath();
     ctx.moveTo(cx, cy - 8);
@@ -108,7 +142,7 @@ export function MinimapCanvas({
     ctx.fill();
 
     ctx.restore();
-  }, [telemetry, getRoadLanes, width, height, rangeMeters]);
+  }, [telemetry, getRoadLanes, getBuildings, width, height, rangeMeters]);
 
   return (
     <canvas
