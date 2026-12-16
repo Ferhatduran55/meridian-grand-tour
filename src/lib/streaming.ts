@@ -46,6 +46,48 @@ export function fadeFor(ageMs: number, durationMs = FADE_MS): number {
   return clamp01(ageMs / Math.max(1, durationMs));
 }
 
+/**
+ * Terrain LOD ring a chunk should be baked at for its distance from the
+ * player. `current` carries hysteresis so a chunk straddling a ring border
+ * does not rebuild itself back and forth every frame — it only upgrades or
+ * downgrades once the player has clearly crossed the boundary.
+ */
+export function lodForDistance(distanceM: number, current: LodRing = 0): LodRing {
+  const HYSTERESIS = 140;
+  if (current === 0) {
+    if (distanceM <= RING_NEAR + HYSTERESIS) return 0;
+    return distanceM <= RING_MID + HYSTERESIS ? 1 : 2;
+  }
+  if (current === 1) {
+    if (distanceM < RING_NEAR - HYSTERESIS) return 0;
+    return distanceM <= RING_MID + HYSTERESIS ? 1 : 2;
+  }
+  if (distanceM < RING_MID - HYSTERESIS)
+    return distanceM < RING_NEAR - HYSTERESIS ? 0 : 1;
+  return 2;
+}
+
+/**
+ * Instance-density scale for a chunk at a distance: grass dissolves early,
+ * trees and roadside furniture hold further out, so the far field keeps its
+ * silhouette without paying for detail nobody can resolve.
+ */
+export function instanceLodScale(
+  distanceM: number,
+  kind: "grass" | "tree" | "rock" | "furniture",
+): number {
+  const bands: Record<typeof kind, [number, number]> = {
+    grass: [380, 900],
+    tree: [1300, 2400],
+    rock: [1500, 2400],
+    furniture: [1400, 2300],
+  };
+  const [near, far] = bands[kind];
+  if (distanceM <= near) return 1;
+  if (distanceM >= far) return 0;
+  return clamp01(1 - (distanceM - near) / (far - near));
+}
+
 export type PoolCounts = {
   trees: number;
   grass: number;

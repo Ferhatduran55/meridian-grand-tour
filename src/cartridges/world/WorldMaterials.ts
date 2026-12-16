@@ -69,11 +69,17 @@ export class WorldMaterials {
         side: THREE.DoubleSide,
       });
 
-    // Global shared material registry reused across all terrain/world chunks
+    // Global shared material registry reused across all terrain/world chunks.
+    // Asphalt carries vertex colours so OSM `surface` tags (gravel, dirt,
+    // concrete, cobble) tint the carriageway instead of uniform tarmac.
     this.materials = {
       terrain: this.surfaceMaterials.grass.material,
       backdrop: backdropTerrain.material,
-      asphalt: standard("#454f51"),
+      asphalt: (() => {
+        const mat = standard("#ffffff");
+        mat.vertexColors = true;
+        return mat;
+      })(),
       marking: standard("#f7f3d8"),
       curb: standard("#c7c8b8"),
       skirt: standard("#93917a"),
@@ -145,7 +151,10 @@ export class WorldMaterials {
             `#include <opaque_fragment>
             float chunkDist = length(vRevealWorldPos.xz - uPlayerPos.xz);
             float uChunkReveal = smoothstep(uRevealInner, uRevealOuter, chunkDist);
-            gl_FragColor.rgb = mix(gl_FragColor.rgb, uTier1Horizon, uChunkReveal * 0.55);`,
+            // Gentle dissolve at the streamed edge: the macro shell is welded
+            // to the same ground now, so it no longer needs a heavy haze mask
+            // (which used to read as fog sitting on the mid-distance).
+            gl_FragColor.rgb = mix(gl_FragColor.rgb, uTier1Horizon, uChunkReveal * 0.35);`,
           );
       };
     }
@@ -153,6 +162,17 @@ export class WorldMaterials {
 
   setHorizonColor(hex: string): void {
     this.uHorizonColor.value.set(hex);
+  }
+
+  /**
+   * Places the Tier-1 horizon-dissolve band at the actual edge of the
+   * streamed terrain (it used to sit at a fixed 800–950 m, which hazed out
+   * everything beyond a kilometre regardless of the streaming radius).
+   */
+  setRevealBand(innerMeters: number, outerMeters: number): void {
+    const inner = Math.max(120, innerMeters);
+    this.uRevealInner.value = inner;
+    this.uRevealOuter.value = Math.max(inner + 60, outerMeters);
   }
 
   update(elapsedTime: number, playerLocalPos?: THREE.Vector3): void {
@@ -229,6 +249,11 @@ export class WorldMaterials {
     biomeKit.rocks.userData.fullCount = rockMatrices.length;
 
     const density = THREE.MathUtils.clamp(foliageDensity, 0, 1);
+    // densityScale is recombined with the distance-based instance LOD
+    // (WorldMapEngine.applyInstanceLod) every time counts are refreshed.
+    biomeKit.grass.userData.densityScale = density;
+    biomeKit.trees.userData.densityScale = density;
+    biomeKit.rocks.userData.densityScale = 1;
     biomeKit.grass.count = Math.floor(grassMatrices.length * density);
     biomeKit.trees.count = Math.floor(treeMatrices.length * density);
 
@@ -266,6 +291,7 @@ export class WorldMaterials {
       const mesh = new THREE.InstancedMesh(geometry, material, count);
       mesh.name = data.kind;
       mesh.userData.fullCount = count;
+      mesh.userData.densityScale = 1;
       for (let i = 0; i < count; i++) {
         const j = i * 7;
         const t = data.transforms;

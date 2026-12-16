@@ -1,11 +1,22 @@
 import { CatmullRomCurve3, Color, Vector3 } from "three";
 import earcut from "earcut";
 import { TangentFrame } from "./coordinates";
+import {
+  SurfaceLayerEngine,
+  crossFallY,
+  laneSurfaceFor,
+  roadTintFor,
+  shoulderWidthFor,
+  superelevationBank,
+  surfaceRelief,
+  type SurfaceRoadSample,
+} from "./SurfaceLayerEngine";
 import type {
   BakedChunk,
   BakedLane,
   BuildingFootprint,
   BuildInput,
+  ChunkLod,
   DemGrid,
   InstanceData,
   LandFeature,
@@ -189,6 +200,15 @@ interface RoadPath {
   bridge: boolean;
   tunnel: boolean;
   oneWay: boolean;
+  /** OSM `surface` tag (lowercased) — drives tint, relief and lane class. */
+  surface: string;
+  /** Graded shoulder width beyond the carriageway edge. */
+  shoulder: number;
+  /** Street-level pavement beside the road, when the OSM data has one. */
+  sidewalk: "" | "both" | "left" | "right";
+  sidewalkWidth: number;
+  /** Per-point superelevation in metres of rise per metre of lateral offset. */
+  banks: number[];
 }
 
 function smoothHeights(points: Vector3[], passes = 5): void {
@@ -198,6 +218,36 @@ function smoothHeights(points: Vector3[], passes = 5): void {
       points[i].y =
         values[i - 1] * 0.25 + values[i] * 0.5 + values[i + 1] * 0.25;
   }
+}
+
+/**
+ * Superelevation along a finished centreline: banks into the curve at the
+ * road's design speed so the outer edge rides up, eased with two passes so
+ * the transition in and out of a curve is gradual.
+ */
+function computeBanks(points: Vector3[], speedKmh: number): number[] {
+  const banks = new Array<number>(points.length).fill(0);
+  for (let i = 1; i < points.length - 1; i++) {
+    const d1x = points[i].x - points[i - 1].x;
+    const d1z = points[i].z - points[i - 1].z;
+    const d2x = points[i + 1].x - points[i].x;
+    const d2z = points[i + 1].z - points[i].z;
+    const seg = Math.hypot(d2x, d2z);
+    if (seg < 1e-4) continue;
+    const dot = d1x * d2x + d1z * d2z;
+    const crossY = d1z * d2x - d1x * d2z;
+    banks[i] = superelevationBank(Math.atan2(crossY, dot), seg, speedKmh);
+  }
+  if (points.length > 1) {
+    banks[0] = banks[1] ?? 0;
+    banks[points.length - 1] = banks[points.length - 2] ?? 0;
+  }
+  for (let pass = 0; pass < 2; pass++) {
+    const src = banks.slice();
+    for (let i = 1; i < banks.length - 1; i++)
+      banks[i] = src[i - 1] * 0.25 + src[i] * 0.5 + src[i + 1] * 0.25;
+  }
+  return banks;
 }
 
 function demoRoads(
@@ -215,13 +265,15 @@ function demoRoads(
   const spacing = 560;
   const amplitude = 180;
   const results: RoadPath[] = [];
+  const lod = input.lod === 1 ? 1 : input.lod === 2 ? 2 : 0;
+  const step = 9 << lod;
 
   const nStart = Math.floor((cx - half - amplitude - spacing) / spacing);
   const nEnd = Math.ceil((cx + half + amplitude + spacing) / spacing);
   for (let n = nStart; n <= nEnd; n++) {
     const baseX = n * spacing;
     const points: Vector3[] = [];
-    for (let z = cz - half - 90; z <= cz + half + 90; z += 9) {
+    for (let z = cz - half - 90; z <= cz + half + 90; z += step) {
       const x =
         baseX + Math.sin(z * 0.0017) * amplitude + Math.sin(z * 0.00043) * 70;
       points.push(new Vector3(x, 0, z));
@@ -248,15 +300,22 @@ function demoRoads(
       )
     )
       continue;
+    const speed = input.theme === "alpine" ? 60 : 70;
+    const city = input.theme !== "alpine";
     results.push({
       id: `demo-route-${n}`,
       points,
       width: input.theme === "alpine" ? 11 : 15,
       lanes: 2,
-      speed: input.theme === "alpine" ? 60 : 70,
+      speed,
       bridge: input.theme === "bosphorus" || input.theme === "tokyo",
       tunnel: false,
       oneWay: false,
+      surface: "asphalt",
+      shoulder: input.theme === "alpine" ? 2.6 : 1.6,
+      sidewalk: city ? "both" : "",
+      sidewalkWidth: 1.8,
+      banks: computeBanks(points, speed),
     });
   }
 
@@ -265,17 +324,17 @@ function demoRoads(
     const gridSpacing = 420;
     for (let n = Math.floor((cx - half - gridSpacing) / gridSpacing); n <= Math.ceil((cx + half + gridSpacing) / gridSpacing); n++) {
       const line: Vector3[] = [];
-      for (let z = cz - half - 90; z <= cz + half + 90; z += 9)
+      for (let z = cz - half - 90; z <= cz + half + 90; z += step)
         line.push(new Vector3(n * gridSpacing, height(n * gridSpacing, z) + 0.65, z));
       if (line.some((p) => Math.abs(p.x - cx) <= half + 70))
-        results.push({ id: `demo-grid-x-${n}`, points: line, width: 12, lanes: 2, speed: 40, bridge: false, tunnel: false, oneWay: false });
+        results.push({ id: `demo-grid-x-${n}`, points: line, width: 12, lanes: 2, speed: 40, bridge: false, tunnel: false, oneWay: false, surface: "asphalt", shoulder: 1.4, sidewalk: "both", sidewalkWidth: 2.0, banks: computeBanks(line, 40) });
     }
     for (let m = Math.floor((cz - half - gridSpacing) / gridSpacing); m <= Math.ceil((cz + half + gridSpacing) / gridSpacing); m++) {
       const line: Vector3[] = [];
-      for (let x = cx - half - 90; x <= cx + half + 90; x += 9)
+      for (let x = cx - half - 90; x <= cx + half + 90; x += step)
         line.push(new Vector3(x, height(x, m * gridSpacing) + 0.65, m * gridSpacing));
       if (line.some((p) => Math.abs(p.z - cz) <= half + 70))
-        results.push({ id: `demo-grid-z-${m}`, points: line, width: 12, lanes: 2, speed: 40, bridge: false, tunnel: false, oneWay: false });
+        results.push({ id: `demo-grid-z-${m}`, points: line, width: 12, lanes: 2, speed: 40, bridge: false, tunnel: false, oneWay: false, surface: "asphalt", shoulder: 1.4, sidewalk: "both", sidewalkWidth: 2.0, banks: computeBanks(line, 40) });
     }
   }
   return results;
@@ -323,8 +382,11 @@ function realRoads(
       const curve = new CatmullRomCurve3(controls, false, "centripetal");
       const length = curve.getLength();
       if (!Number.isFinite(length) || length > 80000) continue;
+      // Road geometry detail scales with the chunk LOD: 4 m spacing up close,
+      // 8 m mid-range, 16 m far — fewer segments, same alignment.
+      const sampleStep = 4 << (input.lod === 1 ? 1 : input.lod === 2 ? 2 : 0);
       const points = curve.getSpacedPoints(
-        Math.max(2, Math.min(16000, Math.ceil(length / 4))),
+        Math.max(2, Math.min(16000, Math.ceil(length / sampleStep))),
       );
       const bridge = road.tags.bridge === "yes" || Number(road.tags.layer) > 0;
       const tunnel =
@@ -355,17 +417,44 @@ function realRoads(
         8,
       );
       const speedRaw = parseFloat(road.tags.maxspeed || "50");
+      const speed = Number.isFinite(speedRaw)
+        ? speedRaw * (road.tags.maxspeed?.includes("mph") ? 1.60934 : 1)
+        : 50;
+      // Street-level fidelity: honour OSM sidewalk/surface/shoulder tags so
+      // the settlement reproduces the mapped environment.
+      const highwayClass = road.tags.highway ?? "";
+      const sidewalkTag = (road.tags.sidewalk ?? "").toLowerCase();
+      let sidewalk: RoadPath["sidewalk"] = "";
+      if (sidewalkTag === "yes" || sidewalkTag === "both") sidewalk = "both";
+      else if (sidewalkTag === "left") sidewalk = "left";
+      else if (sidewalkTag === "right") sidewalk = "right";
+      else if (
+        !["no", "none"].includes(sidewalkTag) &&
+        [
+          "residential",
+          "living_street",
+          "tertiary",
+          "secondary",
+          "primary",
+          "unclassified",
+        ].includes(highwayClass) &&
+        (Number(road.tags.lanes) || 2) <= 4
+      )
+        sidewalk = "both";
       result.push({
         id: `${road.id}:${part}`,
         points,
         width: Number(road.tags.width) || laneCount * 3.4 + 1.4,
         lanes: laneCount,
-        speed: Number.isFinite(speedRaw)
-          ? speedRaw * (road.tags.maxspeed?.includes("mph") ? 1.60934 : 1)
-          : 50,
+        speed,
         bridge,
         tunnel,
         oneWay: ["yes", "1", "-1"].includes(road.tags.oneway),
+        surface: (road.tags.surface ?? "asphalt").toLowerCase(),
+        shoulder: shoulderWidthFor(highwayClass, road.tags),
+        sidewalk,
+        sidewalkWidth: parseFloat(road.tags["sidewalk:width"] ?? "") || 1.8,
+        banks: computeBanks(points, speed),
       });
     }
   }
@@ -407,11 +496,15 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
       ? 0
       : frame.geoToLocal({ ...geo, alt: elevation }).y;
   };
+  const lod: ChunkLod = input.lod === 1 ? 1 : input.lod === 2 ? 2 : 0;
+  // The grading influence reaches up to ~96 m from a centreline, so roads
+  // must be kept (and sampled) inside a matching margin for neighbouring
+  // chunks to grade the shared boundary identically.
   const roads = (
     input.mode === "demo"
       ? demoRoads(input, height)
       : realRoads(input, frame, height)
-  ).filter((road) => road.points.some((p) => inside(p.x, p.z, 70)));
+  ).filter((road) => road.points.some((p) => inside(p.x, p.z, 100)));
 
   // Guarantee a scenic two-lane highway passing through (0, 0) if OSM/Overpass had no roads near origin
   if (roads.length === 0 && Math.hypot(center.x, center.z) <= cellSize) {
@@ -430,53 +523,64 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
       bridge: false,
       tunnel: false,
       oneWay: false,
+      surface: "asphalt",
+      shoulder: 2.2,
+      sidewalk: "",
+      sidewalkWidth: 1.8,
+      banks: computeBanks(pts, 70),
     });
   }
-  const roadIndex = new Map<
-    string,
-    { p: Vector3; width: number; bridge: boolean; tunnel: boolean }[]
-  >();
-  for (const road of roads)
-    for (const p of road.points) {
+
+  // Surface layering engine: one graded road-corridor field that every
+  // consumer (terrain, buildings, scatter, colliders) samples identically.
+  const roadSamples: SurfaceRoadSample[] = [];
+  for (const road of roads) {
+    const halfWidth = road.width / 2;
+    const count = road.points.length;
+    for (let i = 0; i < count; i++) {
+      const p = road.points[i];
       if (!inside(p.x, p.z, 100)) continue;
-      const key = `${Math.floor(p.x / 48)}:${Math.floor(p.z / 48)}`;
-      if (!roadIndex.has(key)) roadIndex.set(key, []);
-      roadIndex.get(key)!.push({
-        p,
-        width: road.width,
-        bridge: road.bridge && p.y - height(p.x, p.z) > 4,
-        tunnel: road.tunnel,
+      const prev = road.points[Math.max(0, i - 1)];
+      const next = road.points[Math.min(count - 1, i + 1)];
+      let dirX = next.x - prev.x;
+      let dirZ = next.z - prev.z;
+      const dirLen = Math.hypot(dirX, dirZ) || 1;
+      dirX /= dirLen;
+      dirZ /= dirLen;
+      const segLen =
+        i < count - 1
+          ? Math.max(0.5, Math.hypot(next.x - p.x, next.z - p.z))
+          : 0.5;
+      roadSamples.push({
+        x: p.x,
+        z: p.z,
+        y: p.y,
+        halfWidth,
+        shoulder: road.shoulder,
+        bank: road.banks[i] ?? 0,
+        dirX,
+        dirZ,
+        segLen,
+        elevated:
+          (road.bridge && p.y - height(p.x, p.z) > 4) || road.tunnel,
+        surface: road.surface,
       });
     }
+  }
+  const surfaceEngine = new SurfaceLayerEngine(roadSamples);
   const nearestRoad = (x: number, z: number) => {
-    let distance = Infinity,
-      roadY = 0,
-      width = 0,
-      elevated = false;
-    const ix = Math.floor(x / 48),
-      iz = Math.floor(z / 48);
-    for (let a = -1; a <= 1; a++)
-      for (let b = -1; b <= 1; b++)
-        for (const r of roadIndex.get(`${ix + a}:${iz + b}`) ?? []) {
-          const d = Math.hypot(x - r.p.x, z - r.p.z);
-          if (d < distance) {
-            distance = d;
-            roadY = r.p.y;
-            width = r.width;
-            elevated = r.bridge || r.tunnel;
-          }
-        }
-    return { distance, roadY, width, elevated };
+    const hit = surfaceEngine.nearest(x, z);
+    if (!hit)
+      return { distance: Infinity, roadY: 0, width: 0, elevated: false };
+    return {
+      distance: hit.distance,
+      roadY: hit.sample.y,
+      width: hit.sample.halfWidth * 2,
+      elevated: hit.sample.elevated,
+    };
   };
-  const terrainHeight = (x: number, z: number) => {
-    const natural = height(x, z),
-      road = nearestRoad(x, z);
-    const inner = road.width * 0.5 + 5.5;
-    const outer = inner + 7.0;
-    if (road.elevated || road.distance > outer) return natural;
-    const blend = 1 - smooth(inner, outer, road.distance);
-    return natural * (1 - blend) + (road.roadY - 0.08) * blend;
-  };
+  const terrainHeight = (x: number, z: number) =>
+    surfaceEngine.grade(x, z, height(x, z)).y;
   const projectedFeatures = input.data.features.map((feature) => ({
     ...feature,
     projected: feature.rings.map((r) =>
@@ -484,7 +588,7 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
     ),
   }));
   const terrain = builder("terrain");
-  const divisions = 64;
+  const divisions = lod === 1 ? 40 : lod === 2 ? 24 : 64;
   const dirt = new Color("#b2a083"),
     gravel = new Color("#b4b4a5");
   const greens = [
@@ -496,13 +600,23 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
   const rock = new Color("#a4a69a"),
     snow = new Color("#f1f1e8"),
     sand = new Color("#d5c4a0");
+  // Corridor vertices (carriageway + shoulder) are pinned during the
+  // smoothing pass below so the graded surface stays tied to the road edge.
+  const holdMask = new Uint8Array((divisions + 1) * (divisions + 1));
   for (let z = 0; z <= divisions; z++)
     for (let x = 0; x <= divisions; x++) {
       const wx = center.x - half + (x / divisions) * cellSize,
         wz = center.z - half + (z / divisions) * cellSize;
-      const y = terrainHeight(wx, wz),
+      const natural = height(wx, wz);
+      const graded = surfaceEngine.grade(wx, wz, natural);
+      const y = graded.y,
         rough = noise(wx / 150, wz / 150),
         color = greens[Math.floor(rough * 3.99)].clone();
+      if (
+        graded.corridor === "carriageway" ||
+        graded.corridor === "shoulder"
+      )
+        holdMask[z * (divisions + 1) + x] = 1;
       const steepness =
         Math.abs(height(wx + 10, wz) - height(wx - 10, wz)) +
         Math.abs(height(wx, wz + 10) - height(wx, wz - 10));
@@ -536,11 +650,40 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
         );
         break;
       }
+      // Surface layers from the grading engine: excavated soil, rock cut
+      // faces, gravel shoulders and re-grassed embankments.
+      const layers = graded.layers;
+      if (layers.soil) color.lerp(dirt, layers.soil * 0.9);
+      if (layers.gravel) color.lerp(gravel, layers.gravel * 0.8);
+      if (layers.rock) color.lerp(rock, layers.rock * 0.85);
+      if (layers.grass) color.lerp(greens[1], layers.grass * 0.45);
       color.multiplyScalar(
         0.94 + hash(Math.round(wx * 0.1), Math.round(wz * 0.1)) * 0.12,
       );
       terrain.vertex(new Vector3(wx, y, wz), color);
     }
+  // Ease the graded earthworks so cut-and-fill slopes read as smooth
+  // ground instead of blocky grid steps. Interior vertices only — boundary
+  // vertices stay raw so neighbouring chunks agree exactly on the seam.
+  {
+    const row = divisions + 1;
+    for (let pass = 0; pass < 2; pass++) {
+      const source = terrain.positions.slice();
+      for (let z = 1; z < divisions; z++)
+        for (let x = 1; x < divisions; x++) {
+          const i = z * row + x;
+          if (holdMask[i]) continue;
+          const y =
+            source[i * 3 + 1] * 0.4 +
+            (source[(i - 1) * 3 + 1] +
+              source[(i + 1) * 3 + 1] +
+              source[(i - row) * 3 + 1] +
+              source[(i + row) * 3 + 1]) *
+              0.15;
+          terrain.positions[i * 3 + 1] = y;
+        }
+    }
+  }
   for (let z = 0; z < divisions; z++)
     for (let x = 0; x < divisions; x++) {
       const i = z * (divisions + 1) + x;
@@ -554,6 +697,52 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
         i + divisions + 2,
       );
     }
+  // Edge skirts: a curtain of vertices dropped below the chunk border that
+  // hides height mismatches against neighbouring chunks at a coarser LOD.
+  {
+    const SKIRT_DROP = 6;
+    const row = divisions + 1;
+    const skirtOf = new Map<number, number>();
+    const skirtVertex = (i: number): number => {
+      let s = skirtOf.get(i);
+      if (s === undefined) {
+        const lx = terrain.positions[i * 3],
+          ly = terrain.positions[i * 3 + 1],
+          lz = terrain.positions[i * 3 + 2];
+        const c = terrain.colors;
+        const shade = new Color(c[i * 3], c[i * 3 + 1], c[i * 3 + 2])
+          .multiplyScalar(0.84);
+        s = terrain.vertex(
+          new Vector3(lx + center.x, ly - SKIRT_DROP, lz + center.z),
+          shade,
+        );
+        skirtOf.set(i, s);
+      }
+      return s;
+    };
+    const skirtEdge = (a: number, b: number) => {
+      const sa = skirtVertex(a),
+        sb = skirtVertex(b);
+      const dx = terrain.positions[b * 3] - terrain.positions[a * 3];
+      const dz = terrain.positions[b * 3 + 2] - terrain.positions[a * 3 + 2];
+      const midX =
+        (terrain.positions[a * 3] + terrain.positions[b * 3]) / 2;
+      const midZ =
+        (terrain.positions[a * 3 + 2] + terrain.positions[b * 3 + 2]) / 2;
+      // Winding so the curtain faces away from the chunk centre.
+      if (dz * midX - dx * midZ >= 0)
+        terrain.indices.push(a, b, sb, a, sb, sa);
+      else terrain.indices.push(b, a, sa, b, sa, sb);
+    };
+    for (let x = 0; x < divisions; x++) {
+      skirtEdge(x, x + 1);
+      skirtEdge(divisions * row + x, divisions * row + x + 1);
+    }
+    for (let z = 0; z < divisions; z++) {
+      skirtEdge(z * row, (z + 1) * row);
+      skirtEdge(z * row + divisions, (z + 1) * row + divisions);
+    }
+  }
 
   // A visual-only distant ring keeps the illustrative demo's horizon continuous.
   // It is never used as live map data or as a driving collider.
@@ -611,6 +800,7 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
     rail = builder("rail");
   for (const road of roads) {
     const { points, width } = road;
+    const banks = road.banks;
     const normalAt = (i: number) => {
       const t = points[Math.min(i + 1, points.length - 1)]
         .clone()
@@ -618,11 +808,23 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
         .normalize();
       return new Vector3(-t.z, 0, t.x).normalize();
     };
-    const offsetAt = (i: number, offset: number, dy = 0) =>
-      points[i]
-        .clone()
-        .addScaledVector(normalAt(i), offset)
-        .add(new Vector3(0, dy, 0));
+    // Road-surface profile: banking on curves, crown camber across the
+    // carriageway, and OSM-surface-dependent pothole relief. Bridge decks
+    // and tunnels stay smooth.
+    const smoothSurface = road.bridge || road.tunnel;
+    const offsetAt = (i: number, offset: number, dy = 0) => {
+      const n = normalAt(i);
+      const p = points[i];
+      const v = new Vector3(p.x + n.x * offset, 0, p.z + n.z * offset);
+      let y = p.y + dy + crossFallY(banks[i] ?? 0, offset);
+      if (!smoothSurface) {
+        const scale = Math.abs(offset) <= width / 2 + 0.7 ? 1 : 0.25;
+        y += surfaceRelief(road.surface, v.x, v.z) * scale;
+      }
+      v.y = y;
+      return v;
+    };
+    const roadTint = new Color(roadTintFor(road.surface));
     let laneRun: number[] = [],
       runIndex = 0;
     const finishRun = () => {
@@ -649,6 +851,7 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
           isBridge: road.bridge,
           isOneWay: road.oneWay,
           laneIndex: lane,
+          surface: laneSurfaceFor(road.surface),
         });
       }
       laneRun = [];
@@ -667,7 +870,7 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
         l1 = offsetAt(i + 1, width / 2),
         r0 = offsetAt(i, -width / 2),
         r1 = offsetAt(i + 1, -width / 2);
-      asphalt.quad(l0, l1, r1, r0);
+      asphalt.quad(l0, l1, r1, r0, roadTint);
       for (const side of [-1, 1]) {
         const edge = (side * width) / 2;
         curb.quad(
@@ -687,12 +890,45 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
         outer0.y = Math.min(p.y - 2, height(outer0.x, outer0.z));
         outer1.y = Math.min(q.y - 2, height(outer1.x, outer1.z));
         const elevated = road.bridge && p.y - height(p.x, p.z) > 4;
+        const hasSidewalk =
+          !elevated &&
+          !road.tunnel &&
+          (road.sidewalk === "both" ||
+            (road.sidewalk === "left" && side === -1) ||
+            (road.sidewalk === "right" && side === 1));
         if (elevated) {
           builder("concrete").quad(
             offsetAt(i, edge + side * 0.55),
             offsetAt(i + 1, edge + side * 0.55),
             offsetAt(i + 1, edge + side * 0.55, -1.4),
             offsetAt(i, edge + side * 0.55, -1.4),
+          );
+        } else if (hasSidewalk) {
+          // Street-level pavement: kerb riser, paved walk with a gentle
+          // crossfall, then a short verge tie-in down to the graded ground.
+          const inOff = edge + side * 0.55;
+          const outOff = inOff + side * road.sidewalkWidth;
+          builder("concrete").quad(
+            offsetAt(i, inOff, 0.025),
+            offsetAt(i + 1, inOff, 0.025),
+            offsetAt(i + 1, inOff, 0.16),
+            offsetAt(i, inOff, 0.16),
+          );
+          builder("concrete").quad(
+            offsetAt(i, inOff, 0.16),
+            offsetAt(i + 1, inOff, 0.16),
+            offsetAt(i + 1, outOff, 0.14),
+            offsetAt(i, outOff, 0.14),
+          );
+          const verge0 = offsetAt(i, outOff, 0.14),
+            verge1 = offsetAt(i + 1, outOff, 0.14);
+          verge0.y = Math.min(verge0.y - 0.4, height(verge0.x, verge0.z));
+          verge1.y = Math.min(verge1.y - 0.4, height(verge1.x, verge1.z));
+          skirt.quad(
+            offsetAt(i, outOff, 0.14),
+            offsetAt(i + 1, outOff, 0.14),
+            verge1,
+            verge0,
           );
         } else if (!road.tunnel)
           skirt.quad(
@@ -821,13 +1057,18 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
     );
     const walls = builder("building"),
       roof = builder("roof");
+    // Ground every wall vertex on the graded surface (clamped so a steep
+    // plot cannot grow a giant skirt), so buildings sit ON the earthworks
+    // instead of floating or sinking into a cut/fill slope.
     for (const ring of rings)
       for (let i = 0; i < ring.length; i++) {
         const a = ring[i],
           b = ring[(i + 1) % ring.length];
+        const groundA = clamp(terrainHeight(a.x, a.z), ground - 3, ground + 3);
+        const groundB = clamp(terrainHeight(b.x, b.z), ground - 3, ground + 3);
         walls.quad(
-          new Vector3(a.x, ground, a.z),
-          new Vector3(b.x, ground, b.z),
+          new Vector3(a.x, groundA, a.z),
+          new Vector3(b.x, groundB, b.z),
           new Vector3(b.x, top, b.z),
           new Vector3(a.x, top, a.z),
           color,
@@ -900,7 +1141,10 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
     }
   }
 
-  const treeCount = Math.round(460 * input.density);
+  // Scatter budgets scale with the chunk LOD: far chunks carry fewer
+  // instances because their detail dissolves at range anyway.
+  const lodDensity = lod === 0 ? 1 : lod === 1 ? 0.62 : 0.34;
+  const treeCount = Math.round(460 * input.density * lodDensity);
   for (let i = 0; i < treeCount; i++) {
     const x =
       center.x + (hash(i + 37, center.x + center.z * 3) - 0.5) * cellSize;
@@ -934,7 +1178,7 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
       hash(i, x) * Math.PI * 2,
     );
   }
-  for (let i = 0; i < 55; i++) {
+  for (let i = 0; i < Math.round(55 * lodDensity); i++) {
     const x = center.x + (hash(i + 904, center.z) - 0.5) * cellSize,
       z = center.z + (hash(i + 202, center.x) - 0.5) * cellSize;
     const y = terrainHeight(x, z),
@@ -942,7 +1186,7 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
     if (y > 0 && near.distance > near.width / 2 + 3)
       instance("rock", x, y, z, 1.3 + hash(x, z) * 4, hash(x, z) * 6);
   }
-  const grassCount = Math.round(900 * input.density);
+  const grassCount = Math.round(900 * input.density * lodDensity);
   for (let i = 0; i < grassCount; i++) {
     const x = center.x + (hash(i + 511, center.x * 2 + center.z) - 0.5) * cellSize;
     const z = center.z + (hash(i + 733, center.z * 2 + center.x) - 0.5) * cellSize;
@@ -1049,6 +1293,7 @@ export function buildWorldChunk(input: BuildInput): BakedChunk {
     lanes,
     buildings: buildingFootprints,
     source: input.mode,
+    lod,
   };
 }
 

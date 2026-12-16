@@ -74,7 +74,12 @@ export interface BakedLane {
   isBridge: boolean;
   isOneWay: boolean;
   laneIndex: number;
+  /** OSM-derived drivable surface class of the lane. */
+  surface?: "asphalt" | "gravel" | "dirt";
 }
+
+/** Terrain/detail level a chunk was baked at (0 = full detail near the player). */
+export type ChunkLod = 0 | 1 | 2;
 
 /** Axis-aligned footprint of a building, in chunk-local world coordinates. */
 export interface BuildingFootprint {
@@ -93,6 +98,8 @@ export interface BuildInput {
   buildings: boolean;
   density: number;
   data: SpatialData;
+  /** Terrain/detail LOD the chunk should be baked at. Defaults to 0. */
+  lod?: ChunkLod;
 }
 export interface BakedChunk {
   key: string;
@@ -104,6 +111,8 @@ export interface BakedChunk {
   lanes: BakedLane[];
   buildings: BuildingFootprint[];
   source: DataMode;
+  /** LOD this chunk was baked at (see `BuildInput.lod`). */
+  lod?: ChunkLod;
 }
 export interface WorkerRequest {
   id: number;

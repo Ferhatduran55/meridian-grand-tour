@@ -6,9 +6,11 @@ import { sampleDem } from "./worldBuilder";
 
 const ANGULAR_SEGMENTS = 48;
 const RADIAL_RINGS = 24;
-const INNER_RADIUS_M = 900;
 const OUTER_RADIUS_M = 24000;
-const WELD_END_M = 1050;
+/** Shell starts this far inside the streamed tier-1 radius (never a gap). */
+const INNER_INSET_M = 400;
+/** Near→far DEM transition runs this far past the tier-1 radius. */
+const WELD_TAIL_M = 1600;
 
 function pointInRing(x: number, z: number, ring: THREE.Vector2[]): boolean {
   let inside = false;
@@ -23,10 +25,15 @@ function pointInRing(x: number, z: number, ring: THREE.Vector2[]): boolean {
 }
 
 /**
- * Tier-2 Real-World Macro DEM & Regional Water Horizon Shell (900m to 24,000m).
- * Uses a single concentric radial clipmap (< 100 KB VRAM) sampled from z=9
- * Terrarium DEM tiles + z=9 OpenFreeMap water polygons, welded smoothly at
- * the 900m-1050m rim to Tier-1 terrain with GPU aerial perspective shading.
+ * Tier-2 Real-World Macro DEM & Regional Water Horizon Shell (streaming
+ * radius to 24,000m). Uses a single concentric radial clipmap (< 100 KB VRAM)
+ * sampled from z=9 Terrarium DEM tiles + z=9 OpenFreeMap water polygons.
+ *
+ * The inner rim starts just inside the streamed tier-1 terrain and welds to
+ * the same ground height across the whole (ragged) tier-1 coverage edge, so
+ * there is never a gap ring or a height step where the two tiers meet. Its
+ * material opts out of scene fog — the shader owns the aerial perspective
+ * out here, and double-fogging turned the far field into a flat wall.
  */
 export class MacroHorizonShell {
   readonly mesh: THREE.Mesh;
@@ -40,13 +47,15 @@ export class MacroHorizonShell {
   private uFogDensity = { value: 0.00055 };
 
   private ringRadii: number[] = [];
+  private innerRadiusM: number;
+  private weldEndM: number;
+  private tier1RadiusM: number;
 
-  constructor() {
-    for (let r = 0; r <= RADIAL_RINGS; r++) {
-      const t = r / RADIAL_RINGS;
-      const radius = INNER_RADIUS_M * Math.pow(OUTER_RADIUS_M / INNER_RADIUS_M, t);
-      this.ringRadii.push(radius);
-    }
+  constructor(tier1RadiusM = 2400) {
+    this.tier1RadiusM = tier1RadiusM;
+    this.innerRadiusM = Math.max(500, tier1RadiusM - INNER_INSET_M);
+    this.weldEndM = tier1RadiusM + WELD_TAIL_M;
+    this.recomputeRadii();
 
     const vertCount = (RADIAL_RINGS + 1) * ANGULAR_SEGMENTS;
     const positions = new Float32Array(vertCount * 3);
@@ -126,6 +135,34 @@ export class MacroHorizonShell {
     this.mesh.castShadow = false;
     this.mesh.receiveShadow = false;
     this.mesh.frustumCulled = false;
+    // Scene fog is linear and reaches to the horizon colour; letting it also
+    // hit this shell stacked two aerial terms and buried the far field in a
+    // flat wall. The shell's own shader is the only fog it receives.
+    this.material.fog = false;
+  }
+
+  private recomputeRadii(): void {
+    this.ringRadii = [];
+    for (let r = 0; r <= RADIAL_RINGS; r++) {
+      const t = r / RADIAL_RINGS;
+      const radius =
+        this.innerRadiusM *
+        Math.pow(OUTER_RADIUS_M / this.innerRadiusM, t);
+      this.ringRadii.push(radius);
+    }
+  }
+
+  /**
+   * Re-anchors the shell to a new streamed radius: the inner rim tracks the
+   * tier-1 edge so the two tiers always meet on the ground, never in a hole.
+   * Call `rebuild` afterwards to re-sample the geometry.
+   */
+  setInnerRadius(tier1RadiusM: number): void {
+    if (tier1RadiusM === this.tier1RadiusM) return;
+    this.tier1RadiusM = tier1RadiusM;
+    this.innerRadiusM = Math.max(500, tier1RadiusM - INNER_INSET_M);
+    this.weldEndM = tier1RadiusM + WELD_TAIL_M;
+    this.recomputeRadii();
   }
 
   setAtmosphere(preset: AtmospherePreset): void {
@@ -137,8 +174,12 @@ export class MacroHorizonShell {
   }
 
   /**
-   * Re-samples the radial clipmap vertices against z=9 DEM tiles & z=9 water polygons,
-   * welding the 900m-1050m inner rim to `getNearHeight(x, z)`.
+   * Re-samples the radial clipmap vertices against z=9 DEM tiles & z=9
+   * water polygons. Across the tier-1 overlap the shell tracks
+   * `getNearHeight(x, z)` (the same ground the streamed terrain is built
+   * from) and is held just below it, so it can neither leave a gap nor poke
+   * through the near terrain; beyond the overlap it blends to the coarse
+   * regional DEM.
    */
   rebuild(
     frame: TangentFrame,
@@ -174,7 +215,19 @@ export class MacroHorizonShell {
 
     for (let r = 0; r <= RADIAL_RINGS; r++) {
       const rad = this.ringRadii[r];
-      const weldT = THREE.MathUtils.smoothstep(rad, INNER_RADIUS_M, WELD_END_M);
+      const weldT = THREE.MathUtils.smoothstep(
+        rad,
+        this.innerRadiusM,
+        this.weldEndM,
+      );
+      // While tier-1 terrain can still be overhead, hold the shell just
+      // below the near ground (fading out past the ragged coverage edge) so
+      // it can never z-fight with or poke through the streamed surface.
+      const capT = 1 - THREE.MathUtils.smoothstep(
+        rad,
+        this.tier1RadiusM - 300,
+        this.tier1RadiusM + 1500,
+      );
       for (let a = 0; a < ANGULAR_SEGMENTS; a++) {
         const theta = (a / ANGULAR_SEGMENTS) * Math.PI * 2;
         const lx = Math.cos(theta) * rad;
@@ -197,7 +250,9 @@ export class MacroHorizonShell {
           farY <= 1.5 &&
           waterRings.some((ring) => ring.length >= 3 && pointInRing(sceneX, sceneZ, ring));
 
-        const y = isWater ? -0.5 : THREE.MathUtils.lerp(nearY, farY, weldT);
+        let y = isWater ? -0.5 : THREE.MathUtils.lerp(nearY, farY, weldT);
+        if (capT > 0)
+          y = y + (Math.min(y, nearY - 0.12) - y) * capT;
         const vertIdx = r * ANGULAR_SEGMENTS + a;
         posAttr.setXYZ(vertIdx, lx, y, lz);
 

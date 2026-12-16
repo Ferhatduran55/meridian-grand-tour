@@ -86,7 +86,7 @@ export class SimulationHost {
   private cssRenderer: CSS3DRenderer;
   private sunLight: THREE.DirectionalLight;
   private hemiLight: THREE.HemisphereLight;
-  private fog: THREE.FogExp2;
+  private fog: THREE.Fog;
   private bgColor = new THREE.Color(0x94b8d7);
 
   private rapierWorld: RAPIER.World | null = null;
@@ -211,8 +211,12 @@ export class SimulationHost {
     this.container.appendChild(this.cssRenderer.domElement);
 
     // Sky, Fog & Localized Shadow Frustum (±55m)
+    // Linear aerial perspective rather than exponential: the old FogExp2
+    // wall was already ~70 % opaque at the tier-1 edge and fully buried the
+    // macro horizon shell beyond ~4 km, flattening the whole far field into
+    // one fog colour. Near/far are re-derived from each preset below.
     this.scene.background = this.bgColor;
-    this.fog = new THREE.FogExp2(0x94b8d7, 0.00055);
+    this.fog = new THREE.Fog(0x94b8d7, 1500, 11000);
     this.scene.fog = this.fog;
 
     this.hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x334155, 0.75);
@@ -395,8 +399,17 @@ export class SimulationHost {
     const spec = ATMOSPHERES[preset];
     this.bgColor.set(spec.skyHorizon);
     this.scene.background = this.bgColor;
+    // Map the preset's fog density onto a linear range: clear air stays
+    // transparent well past the streamed terrain and only dissolves into
+    // the horizon colour near the macro shell's aerial shading.
+    const fogFar = THREE.MathUtils.clamp(
+      1.35 / Math.max(spec.fogDensity, 1e-6),
+      2800,
+      16000,
+    );
     this.fog.color.set(spec.fog);
-    this.fog.density = spec.fogDensity;
+    this.fog.near = fogFar * 0.16;
+    this.fog.far = fogFar;
     this.sunLight.color.set(spec.sun);
     this.sunLight.intensity = spec.sunIntensity;
     this.hemiLight.intensity = spec.ambient;

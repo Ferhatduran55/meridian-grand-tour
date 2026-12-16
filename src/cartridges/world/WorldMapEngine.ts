@@ -21,7 +21,9 @@ import { WorkerClient } from "./WorkerClient";
 import { WorldMaterials } from "./WorldMaterials";
 import type { BiomeScatterKit } from "./TerrainAndBiomeFactory";
 import { MacroHorizonShell } from "./MacroHorizonShell";
-import { demoHeight } from "./worldBuilder";
+import { demoHeight, sampleDem } from "./worldBuilder";
+import type { DemGrid } from "./types";
+import { instanceLodScale, lodForDistance } from "@/lib/streaming";
 import { ATMOSPHERES, type AtmospherePreset } from "@/lib/types";
 
 export interface WorldMapOptions {
@@ -70,9 +72,14 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
   private frame: TangentFrame;
   private worker = new WorkerClient();
   private materials = new WorldMaterials();
-  private macroShell = new MacroHorizonShell();
+  private macroShell: MacroHorizonShell;
   private provider: GeoDataProvider;
   private biomeKits = new Map<string, BiomeScatterKit>();
+  /** Resident DEM grids from loaded chunks — lets ground queries and the
+   *  macro-shell weld sample real elevations synchronously in live mode. */
+  private liveDem: DemGrid[] = [];
+  private liveDemKeys = new Set<string>();
+  private detailClock = 0;
   private centerReadyResolvers: (() => void)[] = [];
   private desired = new Map<string, { x: number; z: number }>();
   private pending = new Set<string>();
@@ -122,7 +129,12 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
     };
 
     this.worldRoot.name = "WorldMapEngine_Root";
+    // The macro shell is anchored to the streamed radius so its inner rim
+    // always meets the tier-1 terrain edge, and the horizon-dissolve band
+    // sits at that same edge instead of a fixed 800–950 m.
+    this.macroShell = new MacroHorizonShell(this.config.streamingRadiusMeters);
     this.worldRoot.add(this.macroShell.mesh);
+    this.applyDetailBands();
     this.frame = new TangentFrame(this.config.initialLocation);
     this.options = {
       ...options,
@@ -143,6 +155,22 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
       },
       this.options.overpassEndpoints,
     );
+  }
+
+  /** Keeps the reveal band and the macro shell pinned to the streaming radius. */
+  private applyDetailBands(): void {
+    const radius = this.config.streamingRadiusMeters;
+    this.materials.setRevealBand(radius - 650, radius - 60);
+  }
+
+  private rememberDem(grids: DemGrid[]): void {
+    for (const grid of grids) {
+      const key = `${grid.z}/${grid.x}/${grid.y}`;
+      if (this.liveDemKeys.has(key)) continue;
+      if (this.liveDem.length >= 48) return;
+      this.liveDemKeys.add(key);
+      this.liveDem.push(grid);
+    }
   }
 
   async init(
@@ -181,11 +209,43 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
         ? await this.provider.getMacroRegion(ref).catch(() => ({ dem: [], water: [] }))
         : { dem: [], water: [] };
     if (this.disposed || epoch !== this.epoch) return;
+
+    // Prefetch the z=12 tiles under the tier-1 rim so the weld samples the
+    // same elevations the streamed terrain was built from (cached, so this
+    // is a no-op on repeat calls).
+    let weldDem: DemGrid[] = [];
+    if (this.options.dataMode === "live") {
+      const offsetDeg = (this.config.streamingRadiusMeters * 1.08) / 111320;
+      const probes = [
+        ref,
+        { lat: ref.lat - offsetDeg, lon: ref.lon - offsetDeg },
+        { lat: ref.lat - offsetDeg, lon: ref.lon + offsetDeg },
+        { lat: ref.lat + offsetDeg, lon: ref.lon - offsetDeg },
+        { lat: ref.lat + offsetDeg, lon: ref.lon + offsetDeg },
+      ];
+      const results = await Promise.allSettled(
+        probes.map((p) => this.provider.getDemAtZoom(p, 12)),
+      );
+      for (const result of results)
+        if (result.status === "fulfilled") weldDem.push(result.value);
+      if (weldDem.length) this.rememberDem(weldDem);
+    }
+    if (this.disposed || epoch !== this.epoch) return;
+
+    const nearHeight = (x: number, z: number): number => {
+      if (weldDem.length) {
+        const geo = this.frame.localToGeo(new THREE.Vector3(x, 0, z));
+        const alt = sampleDem(weldDem, geo.lat, geo.lon);
+        if (alt !== undefined && Number.isFinite(alt))
+          return this.frame.geoToLocal({ ...geo, alt }).y;
+      }
+      return this.getGroundHeightAt(x, z);
+    };
     this.macroShell.rebuild(
       this.frame,
       macro.dem,
       macro.water,
-      (x, z) => this.getGroundHeightAt(x, z),
+      nearHeight,
       this.lastPosition.x,
       this.lastPosition.z,
     );
@@ -273,7 +333,20 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
     this.updateTelemetry();
     const epoch = this.epoch;
     const reference = this.frame.reference;
-    const cacheKey = `baked:v12:${this.options.dataMode}:${this.options.theme}:${reference.lat.toFixed(7)}:${reference.lon.toFixed(7)}:${reference.alt ?? 0}:${key}:${this.config.enableBuildings}`;
+    // Terrain/detail LOD for this chunk: full detail near the player,
+    // reduced grids further out, with hysteresis so ring borders do not
+    // thrash rebuilds.
+    const playerStableX = this.lastPosition.x + this.frame.offset.x;
+    const playerStableZ = this.lastPosition.z + this.frame.offset.z;
+    const chunkDistance = Math.hypot(
+      center.x - playerStableX,
+      center.z - playerStableZ,
+    );
+    const currentLod = Number(
+      this.chunks.get(key)?.group.userData.lod ?? 0,
+    ) as 0 | 1 | 2;
+    const lod = lodForDistance(chunkDistance, currentLod);
+    const cacheKey = `baked:v13:${this.options.dataMode}:${this.options.theme}:${reference.lat.toFixed(7)}:${reference.lon.toFixed(7)}:${reference.alt ?? 0}:${key}:${this.config.enableBuildings}:lod${lod}`;
     try {
       let baked = await this.provider.cache.get<BakedChunk>(cacheKey);
       if (!baked) {
@@ -297,6 +370,7 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
               }
             }
             data = await this.provider.getSpatialData(samples);
+            if (data.dem.length) this.rememberDem(data.dem);
           } catch (liveErr) {
             // Graceful offline/mirror fallback to deterministic demo biome chunk
             buildMode = "demo";
@@ -317,6 +391,7 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
           buildings: this.config.enableBuildings,
           density: 1,
           data,
+          lod,
         });
         if (this.disposed || epoch !== this.epoch) return;
         const bytes =
@@ -357,7 +432,7 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
         group: payload.group,
         colliderVertices: payload.colliderVertices,
         colliderIndices: payload.colliderIndices,
-        surfaceType: "mixed",
+        surfaceType: payload.surfaceType === "dirt" ? "dirt" : "asphalt",
         trafficLanes: payload.trafficLanes.map((lane) => {
           const pts = new Float32Array(lane.points.length * 3);
           for (let i = 0; i < lane.points.length; i++) {
@@ -450,6 +525,14 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
     }
 
     group.userData.source = baked.source;
+    group.userData.lod = baked.lod ?? 0;
+    // Collected once so the distance-based instance LOD can thin counts
+    // without re-traversing the group every pass.
+    const instancedMeshes: THREE.InstancedMesh[] = [];
+    group.traverse((obj) => {
+      if (obj instanceof THREE.InstancedMesh) instancedMeshes.push(obj);
+    });
+    group.userData.instanced = instancedMeshes;
     group.userData.laneMetadata = baked.lanes.map((lane) => ({
       id: lane.id,
       laneIndex: lane.laneIndex,
@@ -483,7 +566,9 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
         speedLimitKmh: lane.speedLimitKmh,
         lanes: 1,
         oneWay: lane.isOneWay,
-        surfaceType: lane.isBridge ? "bridge" : "asphalt",
+        surfaceType: lane.isBridge
+          ? "bridge"
+          : (lane.surface ?? "asphalt"),
       };
     });
 
@@ -494,12 +579,17 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
       maxZ: b.maxZ + group.position.z,
     }));
 
+    const dominant: "asphalt" | "dirt" = trafficLanes.some(
+      (lane) => lane.surfaceType === "dirt",
+    )
+      ? "dirt"
+      : "asphalt";
     return {
       chunkKey: baked.key,
       group,
       colliderVertices: translateVertices(baked.colliderVertices),
       colliderIndices: baked.colliderIndices,
-      surfaceType: "asphalt",
+      surfaceType: dominant,
       trafficLanes,
       buildings,
     };
@@ -561,6 +651,75 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
       this.reconcile(this.lastPosition);
     }
     this.pump();
+
+    // Detail pass: terrain LOD ring rebuilds + distance-based instance LOD,
+    // throttled so it never runs per frame.
+    this.detailClock += Math.max(0, dt);
+    if (this.detailClock >= 0.35) {
+      this.detailClock = 0;
+      this.reconcileLods();
+      this.applyInstanceLod();
+    }
+  }
+
+  /**
+   * Re-bakes any loaded chunk whose distance put it in a different terrain
+   * LOD ring than the one it was built at. The old mesh stays up until the
+   * replacement arrives, so the world never pops a hole.
+   */
+  private reconcileLods(): void {
+    const playerX = this.lastPosition.x + this.frame.offset.x;
+    const playerZ = this.lastPosition.z + this.frame.offset.z;
+    for (const [key, chunk] of this.chunks) {
+      if (this.failed.has(key)) {
+        // A failed rebuild stays failed until the retry window expires.
+        this.rebuilding.delete(key);
+        continue;
+      }
+      if (this.pending.has(key)) continue;
+      const centerX = chunk.group.position.x + this.frame.offset.x;
+      const centerZ = chunk.group.position.z + this.frame.offset.z;
+      const distance = Math.hypot(centerX - playerX, centerZ - playerZ);
+      const current = Number(chunk.group.userData.lod ?? 0) as 0 | 1 | 2;
+      const want = lodForDistance(distance, current);
+      if (want === current || this.rebuilding.has(key)) continue;
+      this.rebuilding.add(key);
+    }
+    this.pump();
+  }
+
+  /**
+   * Thins instanced detail (grass, trees, rocks, roadside furniture) with
+   * distance so far chunks keep their silhouette at a fraction of the cost.
+   */
+  private applyInstanceLod(): void {
+    const playerX = this.lastPosition.x + this.frame.offset.x;
+    const playerZ = this.lastPosition.z + this.frame.offset.z;
+    for (const chunk of this.chunks.values()) {
+      const meshes = chunk.group.userData.instanced as
+        | THREE.InstancedMesh[]
+        | undefined;
+      if (!meshes?.length) continue;
+      const centerX = chunk.group.position.x + this.frame.offset.x;
+      const centerZ = chunk.group.position.z + this.frame.offset.z;
+      const distance = Math.hypot(centerX - playerX, centerZ - playerZ);
+      for (const mesh of meshes) {
+        const full = Number(mesh.userData.fullCount ?? 0);
+        if (!full) continue;
+        const kind =
+          mesh.name === "grass"
+            ? "grass"
+            : mesh.name === "pine" || mesh.name === "tree"
+              ? "tree"
+              : mesh.name === "rock"
+                ? "rock"
+                : "furniture";
+        const scale =
+          instanceLodScale(distance, kind) *
+          Number(mesh.userData.densityScale ?? 1);
+        mesh.count = Math.floor(full * scale);
+      }
+    }
   }
 
   applyOriginShift(_delta: FloatingOriginDelta): void {
@@ -630,6 +789,16 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
   }
 
   getGroundHeightAt(x: number, z: number): number {
+    // In live mode, sample the resident DEM so ground queries (spawn
+    // placement, macro-shell weld, off-road fallback) match the terrain the
+    // chunks were actually built from instead of the procedural fallback.
+    if (this.options.dataMode === "live" && this.liveDem.length > 0) {
+      const geo = this.frame.localToGeo(new THREE.Vector3(x, 0, z));
+      const alt = sampleDem(this.liveDem, geo.lat, geo.lon);
+      if (alt !== undefined && Number.isFinite(alt)) {
+        return this.frame.geoToLocal({ ...geo, alt }).y;
+      }
+    }
     return demoHeight(
       x + this.frame.offset.x,
       z + this.frame.offset.z,
@@ -652,6 +821,8 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
     this.config.initialLocation = { ...localCoord };
     this.lastPosition.set(0, 0, 0);
     this.lastCell = "";
+    this.liveDem = [];
+    this.liveDemKeys.clear();
     this.telemetry.lastError = null;
     await this.init(this.scene ?? undefined, coord);
   }
@@ -663,6 +834,11 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
       1000,
       8000,
     );
+    // Re-anchor the horizon dissolve band and the macro shell to the new
+    // tier-1 edge so the surface layers always meet without a seam.
+    this.applyDetailBands();
+    this.macroShell.setInnerRadius(this.config.streamingRadiusMeters);
+    void this.refreshMacroShell(this.epoch);
     this.reconcile(this.lastPosition);
     this.pump();
   }
@@ -676,12 +852,11 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
           ["pine", "tree", "grass"].includes(obj.name) &&
           obj.userData.fullCount !== undefined
         ) {
-          obj.count = Math.floor(
-            Number(obj.userData.fullCount) * this.config.foliageDensity,
-          );
+          obj.userData.densityScale = this.config.foliageDensity;
         }
       });
     }
+    this.applyInstanceLod();
   }
 
   setBuildings(enabled: boolean): void {
@@ -702,6 +877,8 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
     if (this.options.dataMode === mode) return;
     this.options.dataMode = mode;
     this.telemetry.source = mode;
+    this.liveDem = [];
+    this.liveDemKeys.clear();
     this.provider.dispose();
     this.provider = this.createProvider();
   }
@@ -774,6 +951,8 @@ export class WorldMapEngine implements MasterIWorldMapEngine {
     this.pending.clear();
     this.desired.clear();
     this.rebuilding.clear();
+    this.liveDem = [];
+    this.liveDemKeys.clear();
     this.worldRoot.removeFromParent();
     this.macroShell.dispose();
     this.worker.dispose();

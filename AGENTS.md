@@ -44,7 +44,9 @@ src/
 ├── cartridges/
 │   ├── vehicle/VehicleAssetFactory.ts   # Player GLB loader (/models/vehicles/*.glb) + procedural fallback
 │   ├── traffic/NpcVehicleFactory.ts     # NPC GLB loader + 3D slope-aligned TrafficSpawner
-│   ├── world/                           # Two-tier WorldMapEngine (950m Tier-1 + 24km MacroHorizonShell)
+│   ├── world/                           # Two-tier WorldMapEngine (streamed Tier-1 + 24km MacroHorizonShell)
+│   │                                    #   └ SurfaceLayerEngine.ts: cut/fill road grading, ditches, banking, potholes
+│   │                                    #   └ chunk LOD rings (64/40/24) + edge skirts + distance instance LOD
 │   ├── avatar/AvatarAndIKCartridge.ts   # Modular 3D driver avatar + cabin IK
 │   ├── phone/                           # DiegeticPhone3D (CSS3D) & PhoneOS (6 apps + MinimapCanvas)
 │   ├── audio/VehicleAudioEngine.ts      # Self-contained Web Audio API engine

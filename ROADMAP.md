@@ -72,15 +72,12 @@ Every 3D asset is procedural; no external asset URLs are required for the app to
   bounds; DEM heights blend to procedural terrain over the outer 320 m. Procedural foliage is
   re-grounded to DEM heights and cleared from OSM road corridors, while procedural settlement meshes
   are hidden while the geographic scene is active; OSM building meshes are rendered when present.
-- Still in progress: the terrain now selects world-aligned chunks within the streaming radius,
-  reduces their mesh detail across three distance bands, and uses edge skirts to conceal LOD seams.
-  However, height vertices and provider data remain resident and are rebuilt as one regional
-  composite; chunks are not independently fetched, generated, or unloaded. Junction fill is visual
-  only, not a navigable road graph. Tunnel excavation and portals, full bridge support/clearance
-  validation, better static collision, and adapting traffic/passenger infrastructure to OSM roads
-  remain outstanding. A provider smoke test and production build pass, but browser validation of
-  driving/spawn behavior is blocked because the local page returns HTTP 500 while PostgreSQL at
-  `127.0.0.1:5432` is unavailable.
+- Still in progress: junction fill is visual only, not a navigable road graph. Tunnel excavation
+  and portals, full bridge support/clearance validation, better static collision, and adapting
+  traffic/passenger infrastructure to OSM roads remain outstanding. The provider smoke test, the
+  surface-layering smoke test (`npx tsx scripts/surface-layer-smoke.mjs`), `tsc --noEmit` and the
+  production build all pass, and the local page serves HTTP 200 from the in-memory fallback while
+  PostgreSQL at `127.0.0.1:5432` is unavailable.
 - The existing procedural world remains the offline fallback while integration proceeds. Two
   unrelated platform constraints are documented in `scripts/socket-smoke.mjs`:
   a streaming POST handler is invoked only after the first body chunk arrives (the client primes
@@ -95,5 +92,38 @@ Every 3D asset is procedural; no external asset URLs are required for the app to
   can be switched with `MERIDIAN_NOMINATIM_ENDPOINT`; this keeps the public Nominatim usage bounded
   and replaceable.
 - Still not complete: map/search and the new regional 3D layer do not yet provide end-to-end
-  geographic fidelity. Per-chunk terrain streaming, intersection-aware navigation, road-topology
-  following, complete bridge/tunnel treatment, and accurate static collision remain required.
+  geographic fidelity. Intersection-aware navigation, road-topology following, complete
+  bridge/tunnel treatment, navigable junction fill, and accurate static collision remain required.
+
+## Surface layering, street level and long-range atmosphere (built)
+
+- **Surface layering engine** (`src/cartridges/world/SurfaceLayerEngine.ts`) grades the ground
+  around every road like a real roadbed: cuttings are excavated at a bounded slope with a drainage
+  ditch at the toe, embankments are raised until they meet the natural ground, graded shoulders tie
+  the verge to the carriageway, and bridge/tunnel decks leave the ground underneath untouched.
+  Neighbouring chunks build the same road-sample set inside a matching margin and pin the
+  carriageway/shoulder vertices during smoothing, so the graded ground agrees exactly on chunk
+  seams; edge skirts then hide any residual height difference against a coarser neighbour.
+- **Surface layers** come back with every grade (gravel shoulder, cut soil, rock face that grows
+  with excavation depth, re-grassed fill) and paint the terrain mesh, replacing the old flat blend
+  that left cliffs at the road edge. The engine also supplies superelevation on curves, crown
+  camber, and `surface`-tag-driven pothole relief on the drivable mesh — which is part of the
+  collider, so the suspension feels exactly what the eye sees.
+- **Street-level OSM processing**: `surface`, `sidewalk`, `sidewalk:width`, `shoulder` and
+  `maxspeed` tags now drive the carriageway vertex tint (gravel/dirt/concrete/cobble instead of
+  uniform tarmac), pavement strips with kerb risers, per-lane surface classes on
+  `TrafficLaneSpline.surfaceType`, and building walls are grounded per vertex on the graded
+  surface (clamped to ±3 m) so the settlement sits on the earthworks instead of floating.
+- **LOD and optimisation**: every chunk bakes at a terrain LOD ring — 64/40/24 heightfield,
+  4/8/16 m road sampling, scaled scatter budgets — chosen from the player's distance with 140 m
+  hysteresis (`lodForDistance` in `src/lib/streaming.ts`); crossing a ring re-bakes the chunk in
+  the background while the previous mesh stays resident, and each LOD has its own IndexedDB cache
+  entry. Instance LOD (`instanceLodScale`) thins grass, trees, rocks and roadside furniture by
+  distance on a 350 ms cadence instead of every frame.
+- **Long-distance atmosphere**: scene fog is now linear aerial perspective whose far plane is
+  derived from the preset density (clear air stays transparent past 10 km instead of the FogExp2
+  wall that was already ~70 % opaque at the tier-1 edge), the macro horizon shell opts out of
+  scene fog so its own aerial shader is the only haze it receives, the Tier-1 horizon-dissolve
+  band tracks the streaming radius (and is gentler), and the shell's inner rim is anchored to the
+  streaming radius and welded to the same resident DEM elevations the terrain was built from —
+  removing both the gap ring and the poke-through where the two tiers meet.
